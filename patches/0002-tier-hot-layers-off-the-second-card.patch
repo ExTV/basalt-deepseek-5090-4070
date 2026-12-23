@@ -1,0 +1,159 @@
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -386,12 +386,12 @@
+     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
+     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
+     core::PeerExperts* peer_for(int layer) const {
+-        return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
++        return peers_.empty() || layer < peer_lo_ ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
+     }
+     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
+     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
+     /// Index into `peers()` for `layer`, or -1 without peers.
+-    int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
++    int peer_card_index(int layer) const { return peers_.empty() || layer < peer_lo_ ? -1 : layer_card_[(size_t) layer]; }
+     /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
+     /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
+     int home_card(int layer, int e) const;
+@@ -399,7 +399,7 @@
+     const core::policy::PeerSplit& peer_split() const { return split_; }
+     /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
+     const prefill::ShareRates* share_rates_for(int layer) const {
+-        return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
++        return (size_t) layer < rates_.size() && layer >= peer_lo_ ? &rates_[(size_t) layer] : nullptr;
+     }
+     /// VRAM to keep free on the zero-based peer in peers().
+     uint64_t peer_reserve_bytes(size_t peer) const { return (uint64_t) s_.peer_reserve_for(peer) << 20; }
+@@ -418,7 +418,7 @@
+     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
+     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
+     prefill::PeerShare* share_for(int layer) const {
+-        return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
++        return shares_.empty() || layer < peer_lo_ ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+     }
+     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
+     void release_peer_reduce();
+@@ -714,23 +714,14 @@
+     core::policy::Homes homes_;
+     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
+     int cover_ = 0;                         ///< experts per layer in the RAM tier
+-    // [ds-layers] BASALT_TIER_HOT_LAYERS=N: the first N layers (the ones a long prompt's far rows run) keep no expert in
+-    // the file; the RAM places they take come from the later layers, which hold the file's experts between them.
++    // [ds-layers] BASALT_TIER_HOT_LAYERS=N: the first N layers (the ones a long prompt's far rows run) keep every expert
++    // on the main card or in RAM: none in the file, none on a second card. Their RAM places come from the later layers,
++    // which hold the file's experts and all of the second card's homes between them. homes_ is then the later layers'.
+     int hot_layers_ = 0;
+-    int hot_rest_ram_ = 0;                  ///< RAM places of each later layer
++    int peer_lo_ = 0;                       ///< the first layer with a second card (0, or hot_layers_ beside one)
++    core::policy::Homes hot_lo_;            ///< a hot layer's homes
+     std::vector<int> cover_l_;              ///< [layer] RAM places; empty: cover_ in every layer
+-    core::policy::Homes homes_at(int layer) const {
+-        core::policy::Homes h = homes_;
+-        if (hot_layers_ <= 0) return h;
+-        if (layer < hot_layers_) {
+-            h.ram += h.file;
+-            h.file = 0;
+-        } else {
+-            h.file += h.ram - hot_rest_ram_;
+-            h.ram = hot_rest_ram_;
+-        }
+-        return h;
+-    }
++    const core::policy::Homes& homes_at(int layer) const { return layer < hot_layers_ ? hot_lo_ : homes_; }
+     int cover_at(int layer) const { return cover_l_.empty() ? cover_ : cover_l_[(size_t) layer]; }
+     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
+     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
+--- a/include/basalt/model/peer_hooks.hpp
++++ b/include/basalt/model/peer_hooks.hpp
+@@ -99,6 +99,10 @@
+     void peer_set_stages(std::vector<int> first) { placed_.stage_first = std::move(first); }
+     /// Updates the uniform per-layer peer home count once per-expert compact sizing settles it.
+     void peer_set_homes(int homes) { placed_.homes = homes; }
++    /// [ds-layers] A card's block starts at a later layer than the deal gave it.
++    void peer_set_first(size_t card, int first) {
++        if (card < placed_.first.size()) placed_.first[card] = first;
++    }
+ 
+ protected:
+     // ---- the hooks a model writes (docs/architecture/multi-gpu.md, "Peer")
+--- a/src/core/expert_tier.cpp
++++ b/src/core/expert_tier.cpp
+@@ -511,28 +511,47 @@
+         }
+     }
+     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
+-    if (!peers_.empty()) peer_set_homes(homes_.peer);
+     hot_layers_ = 0;
++    peer_lo_ = 0;
+     cover_l_.clear();
+     if (const char* hv = std::getenv("BASALT_TIER_HOT_LAYERS")) {   // [ds-layers]
+         int n = std::atoi(hv);
+-        const int each = homes_.ram + homes_.file, floor_ram = 4 * std::max(s_.top_k, 1);
+-        if (n > 0 && homes_.file > 0 && homes_.main > 0 && !any_per_expert && !split_stage() && each > 0) {
++        const int off = n_expert_ - homes_.main;   // a hot layer's RAM places: every expert the main card does not home
++        const int floor_ram = 4 * std::max(s_.top_k, 1);
++        const int64_t ram_all = (int64_t) homes_.ram * n_layers_, peer_all = (int64_t) homes_.peer * n_layers_;
++        // the later layers keep at least floor_ram places each: a file expert is read into one of them
++        const auto rest = [&](int k) { return (ram_all - (int64_t) off * k) / (n_layers_ - k); };
++        if (n > 0 && (homes_.file > 0 || homes_.peer > 0) && homes_.main > 0 && !any_per_expert && !split_stage() &&
++            peers_.size() <= 1 && !split_.on()) {
+             n = std::min(n, n_layers_ - 1);
+-            // the later layers keep at least floor_ram places each: a file expert is read into one of them
+-            while (n > 0 && ((int64_t) homes_.ram * n_layers_ - (int64_t) each * n) / (n_layers_ - n) < floor_ram) --n;
++            while (n > 0 && rest(n) < floor_ram) --n;
+             if (n > 0) {
++                core::policy::Homes hi = homes_;
++                hi.peer = (int) std::min<int64_t>(peer_all / (n_layers_ - n), off);
++                hi.ram = (int) std::min<int64_t>(rest(n), off - hi.peer);
++                hi.file = off - hi.peer - hi.ram;
++                hot_lo_ = homes_;
++                hot_lo_.peer = 0;
++                hot_lo_.ram = off;
++                hot_lo_.file = 0;
+                 hot_layers_ = n;
+-                hot_rest_ram_ = (int) (((int64_t) homes_.ram * n_layers_ - (int64_t) each * n) / (n_layers_ - n));
+-                const core::policy::Homes lo = homes_at(0), hi = homes_at(n);
+-                basalt::log::info(s_.area.c_str(), "hot layers 0-%d: RAM %d, file %d a layer; layers %d-%d: RAM %d, file %d "
+-                                  "(BASALT_TIER_HOT_LAYERS=%s)", n - 1, lo.ram, lo.file, n, n_layers_ - 1, hi.ram, hi.file, hv);
++                homes_ = hi;
++                if (!peers_.empty()) {   // the second card's block is the later layers: no home and no prompt share before it
++                    peer_lo_ = n;
++                    blocks_.lo[0] = n;
++                    peer_set_first(1, n);
++                    fill_share_rates();
++                }
++                basalt::log::info(s_.area.c_str(), "hot layers 0-%d: main card %d, RAM %d a layer; layers %d-%d: main card %d, "
++                                  "second card %d, RAM %d, file %d (BASALT_TIER_HOT_LAYERS=%s)", n - 1, hot_lo_.main, hot_lo_.ram,
++                                  n, n_layers_ - 1, hi.main, hi.peer, hi.ram, hi.file, hv);
+             }
+         }
+         if (hot_layers_ == 0)
+-            basalt::log::warn(s_.area.c_str(), "BASALT_TIER_HOT_LAYERS=%s: not applied (needs main-card homes, experts in "
+-                              "the file, one blob size a layer and RAM for the hot layers)", hv);
++            basalt::log::warn(s_.area.c_str(), "BASALT_TIER_HOT_LAYERS=%s: not applied (needs main-card homes, at most one "
++                              "second card, one blob size a layer and RAM for the hot layers)", hv);
+     }
++    if (!peers_.empty()) peer_set_homes(homes_.peer);
+     ram_places_ = 0;
+     lead_on_ = false;
+     ram_home_.clear();
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -248,7 +248,7 @@
+ }
+ 
+ int ExpertTier::home_card(int layer, int e) const {
+-    if (peers_.empty()) return -1;
++    if (peers_.empty() || layer < peer_lo_) return -1;
+     if (!split_.on()) {
+         const int c = layer_card_[(size_t) layer];
+         return peers_[(size_t) c]->has(layer, e) ? c : -1;
+@@ -588,7 +588,7 @@
+ }
+ 
+ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
+-    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
++    if (homes_.peer == 0 || layer < peer_lo_ || spare_[(size_t) layer] < 0) return false;
+     const size_t base = (size_t) layer * n_expert_;
+     int32_t slot = -1;
+     uint64_t oldest = ~0ull;

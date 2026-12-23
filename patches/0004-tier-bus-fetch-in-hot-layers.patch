@@ -1,0 +1,23 @@
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -796,7 +796,8 @@
+     if (s_.diag_tier_frozen) return 0;
+     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
+     // with the RAM tier caching the file the bus stays with the reads and the promotions
+-    if (reads_.is_open()) return 0;
++    // [ds-layers] a hot layer has no expert in the file, so none of its RAM places changes under a bus copy
++    if (reads_.is_open() && layer >= hot_layers_) return 0;
+     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
+     int np = 0, nf = 0;
+     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -325,7 +325,7 @@
+ // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
+ // rather than activating a tiny bank that would starve wide-window fetches.
+ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
+-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || reads_.is_open()) return;
++    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || (reads_.is_open() && hot_layers_ == 0)) return;
+     uint64_t free_b = 0, total_b = 0;
+     std::string why;
+     if (!core::device_memory(-1, free_b, total_b, why)) return;

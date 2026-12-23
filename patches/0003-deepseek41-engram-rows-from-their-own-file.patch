@@ -1,0 +1,43 @@
+diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
+index bbd3aeb56..bbc5440c3 100644
+--- a/src/models/deepseek41/model.cpp
++++ b/src/models/deepseek41/model.cpp
+@@ -30,6 +30,8 @@
+ #include "models/deepseek41/stq_peer_prefill.hpp"
+ #include "models/deepseek41/vhead_policy.hpp"
+ 
++#include <system_error>
++#include <filesystem>
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+@@ -173,8 +175,27 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                 return false;
+-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+-            return false;
++        } else {
++            // [ds-layers] BASALT_DS41_ENGRAM_FILE=PATH: the table's rows from a file of their own (the pack's bytes
++            // [file_offset, file_offset + rows * row_bytes), row 0 at byte 0), which can sit where small reads are cheap
++            // (on btrfs, a file without checksums: 424K against 167K 4 KiB reads a second on this machine's drive).
++            std::string path = e.path;
++            uint64_t offset = e.file_offset;
++            const uint64_t bytes = e.rows * (uint64_t) e.row_bytes;
++            if (const char* f = std::getenv("BASALT_DS41_ENGRAM_FILE"); f && *f) {
++                std::error_code ec;
++                const uint64_t have = std::filesystem::file_size(f, ec);
++                if (ec || have < bytes) {
++                    err = std::string("BASALT_DS41_ENGRAM_FILE=") + f + ": needs the " + std::to_string(bytes) +
++                          " bytes at offset " + std::to_string(e.file_offset) + " of " + e.path;
++                    return false;
++                }
++                path = f;
++                offset = 0;
++                basalt::log::info("basalt deepseek41", "Engram rows from %s (%.1f GiB)", f,
++                                  (double) bytes / 1073741824.0);
++            }
++            if (!engram_->open(path, offset, e.rows, 256, 1 << 20, err, e.row_bytes)) return false;
+         }
+     }
+     return true;

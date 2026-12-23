@@ -1,0 +1,151 @@
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -714,6 +714,24 @@
+     core::policy::Homes homes_;
+     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
+     int cover_ = 0;                         ///< experts per layer in the RAM tier
++    // [ds-layers] BASALT_TIER_HOT_LAYERS=N: the first N layers (the ones a long prompt's far rows run) keep no expert in
++    // the file; the RAM places they take come from the later layers, which hold the file's experts between them.
++    int hot_layers_ = 0;
++    int hot_rest_ram_ = 0;                  ///< RAM places of each later layer
++    std::vector<int> cover_l_;              ///< [layer] RAM places; empty: cover_ in every layer
++    core::policy::Homes homes_at(int layer) const {
++        core::policy::Homes h = homes_;
++        if (hot_layers_ <= 0) return h;
++        if (layer < hot_layers_) {
++            h.ram += h.file;
++            h.file = 0;
++        } else {
++            h.file += h.ram - hot_rest_ram_;
++            h.ram = hot_rest_ram_;
++        }
++        return h;
++    }
++    int cover_at(int layer) const { return cover_l_.empty() ? cover_ : cover_l_[(size_t) layer]; }
+     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
+     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
+     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
+--- a/src/core/expert_tier.cpp
++++ b/src/core/expert_tier.cpp
+@@ -512,6 +512,27 @@
+     }
+     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
+     if (!peers_.empty()) peer_set_homes(homes_.peer);
++    hot_layers_ = 0;
++    cover_l_.clear();
++    if (const char* hv = std::getenv("BASALT_TIER_HOT_LAYERS")) {   // [ds-layers]
++        int n = std::atoi(hv);
++        const int each = homes_.ram + homes_.file, floor_ram = 4 * std::max(s_.top_k, 1);
++        if (n > 0 && homes_.file > 0 && homes_.main > 0 && !any_per_expert && !split_stage() && each > 0) {
++            n = std::min(n, n_layers_ - 1);
++            // the later layers keep at least floor_ram places each: a file expert is read into one of them
++            while (n > 0 && ((int64_t) homes_.ram * n_layers_ - (int64_t) each * n) / (n_layers_ - n) < floor_ram) --n;
++            if (n > 0) {
++                hot_layers_ = n;
++                hot_rest_ram_ = (int) (((int64_t) homes_.ram * n_layers_ - (int64_t) each * n) / (n_layers_ - n));
++                const core::policy::Homes lo = homes_at(0), hi = homes_at(n);
++                basalt::log::info(s_.area.c_str(), "hot layers 0-%d: RAM %d, file %d a layer; layers %d-%d: RAM %d, file %d "
++                                  "(BASALT_TIER_HOT_LAYERS=%s)", n - 1, lo.ram, lo.file, n, n_layers_ - 1, hi.ram, hi.file, hv);
++            }
++        }
++        if (hot_layers_ == 0)
++            basalt::log::warn(s_.area.c_str(), "BASALT_TIER_HOT_LAYERS=%s: not applied (needs main-card homes, experts in "
++                              "the file, one blob size a layer and RAM for the hot layers)", hv);
++    }
+     ram_places_ = 0;
+     lead_on_ = false;
+     ram_home_.clear();
+@@ -690,7 +711,7 @@
+         for (int l = 0; l < n_layers_; ++l)
+             resident_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                                   ? ram_compact_span_[(size_t) l]
+-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
++                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_at(l);
+         std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
+                     (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
+         std::fflush(stdout);
+@@ -915,6 +936,15 @@
+ program::ExpertSpill ExpertTier::spill() const {
+     uint64_t one_each = 0;
+     for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
++    if (hot_layers_ > 0) {   // [ds-layers] each layer's own count
++        int64_t n = 0;
++        uint64_t bytes = 0;
++        for (int l = 0; l < n_layers_; ++l) {
++            n += homes_at(l).file;
++            bytes += s_.layers[(size_t) l].blob_bytes * (uint64_t) homes_at(l).file;
++        }
++        return {n, (int64_t) n_layers_ * n_expert_, bytes};
++    }
+     return {(int64_t) n_layers_ * homes_.file, (int64_t) n_layers_ * n_expert_, one_each * (uint64_t) homes_.file};
+ }
+ 
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -209,7 +209,7 @@
+     for (int l = 0; l < n_layers_; ++l)
+         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                  ? ram_compact_span_[(size_t) l]
+-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
++                 : (uint64_t) (cover_at(l) + 1) * s_.layers[(size_t) l].blob_bytes;
+     return n;
+ }
+ 
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -70,7 +70,7 @@
+         for (int r = 0; r < n_expert_; ++r) {
+             const int e = ranked(l, r);
+             const size_t idx = (size_t) l * n_expert_ + e;
+-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
++            switch (core::policy::place_of_rank(homes_at(l), homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+                 case core::policy::Place::Main: {
+                     int32_t slot = -1;
+                     if (base_cap_.empty()) {
+@@ -119,6 +119,10 @@
+         std::sort(held.begin(), held.end());
+         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
+         most = std::max(most, (int) held.size());
++        if (hot_layers_ > 0) {   // [ds-layers] each layer's own places
++            if (cover_l_.empty()) cover_l_.assign((size_t) n_layers_, 0);
++            cover_l_[(size_t) l] = (int) held.size();
++        }
+     }
+     cover_ = most;
+     if (cover_ <= 0 && device_home.empty()) return true;
+@@ -144,7 +148,7 @@
+                 }
+                 ram_compact_span_[(size_t) l] = off;
+             } else {
+-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
++                spare_[(size_t) l] = cover_at(l);   // one more RAM place per layer takes the experts on the move
+             }
+         }
+     }
+@@ -157,7 +161,7 @@
+         if (cover_ <= 0) continue;
+         const uint64_t span = ram_compact_[(size_t) l]
+                                   ? ram_compact_span_[(size_t) l]
+-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
++                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_at(l) + 1);
+         ram_total += core::ram_padded(span);
+     }
+     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+@@ -165,7 +169,7 @@
+     for (int l = 0; l < n_layers_; ++l) {
+         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+         if (cover_ <= 0) continue;
+-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
++        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_at(l) + 1);
+         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+             err = s_.name + ": cannot allocate the RAM expert tier";
+             return false;
+@@ -493,7 +497,7 @@
+     for (int l = 0; l < n_layers_; ++l)
+         loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                             ? ram_compact_span_[(size_t) l]
+-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
++                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_at(l);
+     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
+                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
+     return true;

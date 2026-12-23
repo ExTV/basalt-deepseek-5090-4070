@@ -1,0 +1,21 @@
+{
+ "version": 2,
+ "models": [
+  {
+   "model": "/path/to/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M.basalt",
+   "alias": "deepseek-v4.1-flash",
+   "gpu": "0,1",
+   "max-context": 524288,
+   "kv": "fp8",
+   "vision": "dynamic",
+   "temperature": 1.0,
+   "top-p": 1.0,
+   "gpu-mode": "peer",
+   "ram-reserve-mib": 3200
+  }
+ ],
+ "server": {
+  "host": "127.0.0.1",
+  "port": 8888
+ }
+}
