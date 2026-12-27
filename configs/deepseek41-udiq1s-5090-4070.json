@@ -12,8 +12,7 @@
    "top-p": 1.0,
    "gpu-mode": "peer",
    "ram-reserve-mib": 800,
-   "expert-profile-save": "/path/to/deepseek41-learned.prof",
-   "peer-reserve-mib": 1300
+   "expert-profile-save": "/path/to/deepseek41-learned.prof"
   }
  ],
  "server": {

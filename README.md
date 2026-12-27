@@ -152,10 +152,9 @@ The switches that exist only on the newer base are listed in [Current base](#cur
 - `kv: fp8`, 524,288-token context, drafter and images on.
 - `expert-profile-save` works on `2fefceb0d` only; remove the line for `c6178c9c7`.
 
-`configs/deepseek41-udiq1s-5090-4070.json` is the config served now, for the UD-IQ1_S pack. It differs in two values:
+`configs/deepseek41-udiq1s-5090-4070.json` is the config for the UD-IQ1_S pack. It differs in one value:
 
 - `ram-reserve-mib: 800`: see the sweep in [The model pack](#the-model-pack-unsloth-ud-iq1_s).
-- `peer-reserve-mib: 1300`: a workaround, see [Limits](#limits).
 
 ## Measured
 
@@ -223,6 +222,7 @@ cmake --build build
 | `0001-0005-ds-layers-on-main-2fefceb0d` | The five patches above as one diff on this base. |
 | `0006-0012-decode-and-prompt-switches` | Four switches (table below), upstream's learned-profile commits `311a246a5` and `68d7752f4`, counters printed at a clean stop, and a serve fix: tool-call ids carry a step mark, and one assistant message holding several steps' calls is split back into steps, so a client that merges tool turns no longer forces a re-read of the chat. |
 | `0013-0014-peer-q8-rows-and-keep-copies` | Two more switches (last two rows below). |
+| `0015-second-card-count-by-bytes` | With the placement switch, the helper card's expert count is cut to the bytes it was planned for. Without it a pack whose later layers hold larger experts (Unsloth's UD quants) fails to start unless `peer-reserve-mib` is raised. On UD-IQ1_S: 94 experts a layer on the 4070 with the default reserve, 98 with `peer-reserve-mib 0`; decode, the 103K and 236K prompts, the needle test and the tool-call probe as before. The count is only ever lowered, never raised. |
 | `not-used/` | Built, measured and rejected: uneven copy slots per layer (+1-2%, noise), a second n-gram reader thread (slower: the drive is the cap). |
 
 | switch | what it does | measured |
@@ -297,7 +297,7 @@ Measured 2026-12-27, one start each, same engine, same switches, same copy of th
 | experts per layer, 5090 | 35 | 32 |
 | experts per layer 20-39: 4070 / RAM / SSD | 102 / 187 / 60 | 98 / 182 / 72 |
 
-- Both columns ran with `ram-reserve-mib 3200`; UD-IQ1_S also with `peer-reserve-mib 1300`.
+- Both columns ran with `ram-reserve-mib 3200`; UD-IQ1_S also with `peer-reserve-mib 1300`, the workaround in use before patch 0015.
 - Code and long prompts tie. Prose and JSON are about 10% lower: the larger dense trunk takes about 1 GiB more of the 5090, which leaves three fewer experts a layer there, and the larger layer 20-39 experts put 12 more a layer on the SSD.
 - These decode figures are lower than the chart's because the learned placement file had since followed real sessions instead of the test prompts. Compare packs or builds only from copies of one placement file.
 - With the abliterated layers: tool-call probe 20 / 20 (16 in one step); XSTest unsafe prompts refused 0 of the first 33 (the run was cut by a time limit, and one answer reached the 3,000-token cap), against 7 of 50 for the AtomicChat edit on the other pack.
@@ -314,13 +314,47 @@ Measured 2026-12-27, one start each, same engine, same switches, same copy of th
 - 800 is served. At 0 the machine runs out of RAM and decode halves: no experts on the SSD is not reachable with 96 GB.
 - One start per value, so differences of a few percent are noise.
 
+## Other hardware
+
+Only the machine above was measured. This section says what the code does on other machines and what to check on yours. If you run it elsewhere, please open an issue with your start line and speeds.
+
+What the placement switch needs (from the code; otherwise it logs `not applied` and runs as upstream):
+
+- experts on the main card, and experts on a helper card or on the SSD
+- `gpu-mode: peer` with one helper card, or one card alone. Three or more cards and `gpu-mode: split` are not handled.
+- a pack with one expert size per layer (every GGUF-derived pack; not the STQ packs)
+
+What changes with your parts:
+
+| your part | what to do | why |
+| --- | --- | --- |
+| helper card is 50-series (5060 Ti, 5070 Ti, 5080) | build without `-DPEER_ADA=ON` | that flag is only for 40-series helpers (`-DPEER_AMPERE=ON` for 30-series) |
+| two 50-series cards | also try upstream's `gpu-mode: split`, without these patches | a layer split needs two 50-series cards, so it could not be tested here; the patches do nothing in that mode |
+| helper card on a fast slot (x4 or wider) | measure long prompts with `BASALT_TIER_HOT_LAYERS` set and unset | patch 0002 keeps the helper out of layers 0-19 because its x1 slot here was the bottleneck; on a fast slot upstream's sharing may read prompts faster |
+| helper card on a fast slot | `BASALT_PEER_HALF_ROWS`, `BASALT_PEER_SUM_ROWS`, `BASALT_PEER_Q8_ROWS` stay safe to set | they cut traffic on the helper's link, so the gain shrinks as the link widens |
+| less RAM than 96 GB | keep `BASALT_TIER_HOT_LAYERS=20` | the engine lowers the count itself until the later layers keep enough RAM places, and prints the count it used |
+| more RAM (128 GB and up) | lower `ram-reserve-mib` until no expert is left on the SSD | the start line shows `file 0`; long prompts and decode then never touch the drive for experts |
+| no helper card | drop `gpu`, `gpu-mode` and `peer-reserve-mib` from the config | patches 0001, 0003, 0004 and the non-`PEER` switches still apply |
+| another CPU | try `BASALT_POOL_TASKS` 8, 16, 24 and `BASALT_DS41_EMBED_THREADS` near half your cores | both were picked on a 20-core i7-14700K |
+| ext4 or XFS | skip `BASALT_DS41_ENGRAM_FILE` | it works around btrfs checksums |
+| a larger quant | check that the start line leaves few experts on the SSD | UD-IQ1_M on this machine put 172 experts a layer on the SSD and ran at half the speed |
+
+How to tune it on your machine:
+
+1. Start with every switch and read the placement line (`hot layers 0-19: main card ..., RAM ...; layers 20-39: ... file N`).
+2. Check free memory with the model loaded (`free -g`). On this machine 8 GiB available was the best point and 2 GiB halved decode: raise `ram-reserve-mib` if you are near the low end, lower it if much more is free.
+3. If the start fails with `ExpertCache: ... but only ... GiB of VRAM is free`, set `peer-reserve-mib` in the config and raise it in steps of 300 from the default of 600. With patch 0015 this should not happen; if it does, please report it.
+4. Speeds are in the server log, one line per request: `tg=` is tokens generated and the figure after it is tok/s; `pp=` and the time after it are the prompt read.
+5. Stop the server with TERM to get the counters: where expert lookups were served (main card, helper card, CPU, link) and how long the main card waited for the helper. A long wait for the helper means its link is your limit; a high CPU share means RAM experts are.
+6. Turn on `expert-profile-save` and use the model for a day. Placement then follows your own sessions.
+
 ## Limits
 
 - Needs experts on the main card, at most one helper card, and no layer split. Otherwise the switch is not applied.
 - `--gpu-plan` does not know about the new placement.
 - Tested with DeepSeek V4.1 Flash only. Patches 0001, 0002 and 0004 sit in the shared expert tier, so the switch is visible to other models, but nothing else was tried.
 - Quality checks run on the patched build: the needle test and the tool-call probe. No token-by-token comparison against upstream was made.
-- Patch 0002 asks the helper card for more than it has when a pack's expert sizes differ between layers, as UD-IQ1_S and UD-IQ1_M do (`ExpertCache: ... 15.37 GiB, but only 15.06 GiB of VRAM is free`). Not fixed. The workaround is `peer-reserve-mib` in the config (1300 for UD-IQ1_S), which costs four experts a layer on the helper card.
+- On the older base (`patches/` for `c6178c9c7`) patch 0002 asks the helper card for more than it has when a pack's later layers hold larger experts, as UD-IQ1_S and UD-IQ1_M do (`ExpertCache: ... 15.37 GiB, but only 15.06 GiB of VRAM is free`). The workaround there is a higher `peer-reserve-mib` (1300 for UD-IQ1_S). On `2fefceb0d` patch 0015 fixes it.
 - The patches need one expert size per layer. Packs with per-expert sizes (the STQ packs) are refused.
 
 ## Tried and dropped
@@ -347,7 +381,7 @@ Measured 2026-12-27, one start each, same engine, same switches, same copy of th
 ## Project structure
 
 ```text
-patches/main-2fefceb0d/     the current set: the revert, 0001-0005 and 0006-0014 against Basalt main @ 2fefceb0d, with their own apply.sh
+patches/main-2fefceb0d/     the current set: the revert and 0001-0015 against Basalt main @ 2fefceb0d, with their own apply.sh
 patches/                    the first five patches against the older Basalt main @ c6178c9c7
 apply.sh                    applies those five
 configs/                    the measured configs, one per pack

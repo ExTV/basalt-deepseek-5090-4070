@@ -17,3 +17,7 @@ patch -d "$T" -p1 -s < "$D/0006-0012-decode-and-prompt-switches.patch"; echo "ap
 # decode) and BASALT_TIER_KEEP_COPIES (a 2K-16K prompt takes only the copy slots its workspaces need), both off unless set.
 patch -d "$T" -p1 -s --dry-run < "$D/0013-0014-peer-q8-rows-and-keep-copies.patch" >/dev/null || { echo "0013-0014 does not fit (0000-0012 stay applied)" >&2; exit 1; }
 patch -d "$T" -p1 -s < "$D/0013-0014-peer-q8-rows-and-keep-copies.patch"; echo "applied 0013-0014"
+# 0015 (2026-12-27): with BASALT_TIER_HOT_LAYERS the second card's expert count is cut to the bytes it was planned for, so a
+# pack whose later layers hold larger experts (Unsloth's UD quants) starts without a raised peer-reserve-mib.
+patch -d "$T" -p1 -s --dry-run < "$D/0015-second-card-count-by-bytes.patch" >/dev/null || { echo "0015 does not fit (0000-0014 stay applied)" >&2; exit 1; }
+patch -d "$T" -p1 -s < "$D/0015-second-card-count-by-bytes.patch"; echo "applied 0015"

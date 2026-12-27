@@ -1,0 +1,18 @@
+--- a/src/core/expert_tier.cpp
++++ b/src/core/expert_tier.cpp
+@@ -533,6 +533,15 @@
+             if (n > 0) {
+                 core::policy::Homes hi = homes_;
+                 hi.peer = (int) std::min<int64_t>(peer_all / (n_layers_ - n), off);
++                // The second card was sized for homes_.peer experts of every layer. A pack whose later layers hold larger
++                // experts needs more bytes for the same count there, so the count is cut to the bytes of that plan.
++                uint64_t all_b = 0, late_b = 0;
++                for (int l = 0; l < n_layers_; ++l) {
++                    const uint64_t b = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
++                    all_b += b;
++                    if (l >= n) late_b += b;
++                }
++                if (late_b > 0) hi.peer = (int) std::min<uint64_t>((uint64_t) hi.peer, (uint64_t) homes_.peer * all_b / late_b);
+                 hi.ram = (int) std::min<int64_t>(rest(n), off - hi.peer);
+                 hi.file = off - hi.peer - hi.ram;
+                 hot_lo_ = homes_;
