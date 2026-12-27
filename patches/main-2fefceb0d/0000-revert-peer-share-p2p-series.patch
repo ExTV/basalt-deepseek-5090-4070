@@ -1,0 +1,2575 @@
+diff --git a/cmake/core_libs.cmake b/cmake/core_libs.cmake
+index 71ac2fb8f..a01b86c55 100644
+--- a/cmake/core_libs.cmake
++++ b/cmake/core_libs.cmake
+@@ -235,7 +235,7 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
+ # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
+ add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
+-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/expert_tier_share.cpp src/core/tier_reports.cpp)
++  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+ target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+ target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
+ if(BASALT_MODEL_QWEN4EXP)
+diff --git a/cmake/cpu_prefill_libs.cmake b/cmake/cpu_prefill_libs.cmake
+index 1b41fee0e..cecbf07c5 100644
+--- a/cmake/cpu_prefill_libs.cmake
++++ b/cmake/cpu_prefill_libs.cmake
+@@ -188,9 +188,9 @@ if(MSVC)
+ endif()
+ target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
+ # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products
+-add_library(peer_share STATIC src/prefill/peer_share.cpp src/prefill/peer_share_bufs.cpp)
++add_library(peer_share STATIC src/prefill/peer_share.cpp)
+ target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+-target_link_libraries(peer_share PUBLIC mmq kernels core ${_gpu_runtime_target})
++target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})
+ if(BASALT_MODEL_QWEN4EXP)
+ target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8 prefill_q8)
+ # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
+diff --git a/include/basalt/core/expert_tier.hpp b/include/basalt/core/expert_tier.hpp
+index e7eb8414f..4556d10ba 100644
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -537,7 +537,6 @@ private:
+     bool load_ram(core::LoadPlan& reads, std::string& err);
+     bool land_ram(std::string& err);
+     bool open_share(size_t card, std::string& err);
+-    void tune_share(size_t card);
+     void fill_share_rates();
+     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
+     bool peer_card(size_t card, int device, std::string& err) override;
+diff --git a/include/basalt/core/tier_policy.hpp b/include/basalt/core/tier_policy.hpp
+index 6aaf81b9e..6ef73a2d0 100644
+--- a/include/basalt/core/tier_policy.hpp
++++ b/include/basalt/core/tier_policy.hpp
+@@ -696,16 +696,4 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert,
+     return best;
+ }
+ 
+-/// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
+-/// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
+-inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
+-                                       uint64_t acc_keep, uint64_t prefill_keep) {
+-    const uint64_t avail = free_bytes + base_peer;
+-    const uint64_t base_keep = acc_keep + prefill_keep;
+-    const uint64_t grow_keep = peer_reserve + base_keep;
+-    const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
+-    const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
+-    return std::min(acc_budget, std::max(base_peer, grow_budget));
+-}
+-
+ }  // namespace basalt::core::policy
+diff --git a/include/basalt/prefill/peer_share.hpp b/include/basalt/prefill/peer_share.hpp
+index 640dae3c4..e5fac54a1 100644
+--- a/include/basalt/prefill/peer_share.hpp
++++ b/include/basalt/prefill/peer_share.hpp
+@@ -31,13 +31,9 @@ public:
+         int64_t max_rows = 0;          ///< rows a layer may send: the chunk's tokens times the routed experts per token
+         int n_expert = 0;              ///< experts per layer
+         int launch_experts = 6;        ///< experts staged together, the most one launch covers
+-        int stage_experts = 0;         ///< RAM experts per staging buffer when zero-copy is used (0: launch_experts)
+         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
+         int stage_bufs = 2;            ///< groups staged at once (1 to kMaxStageBufs)
+         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+-        bool fused_act = false;        ///< omit pre-allocated FP32 `h` buffer (allocate lazily only if `!Layer::act_quant`)
+-        bool reduce_primary = false;   ///< pre-allocate only `out[0]` on peer (allocate `out[1..]` lazily only when `!use_reduce`)
+-        size_t peer_reserve_bytes = 0; ///< peer VRAM kept free during dynamic staging and optional fallback growth
+     };
+     /// Device bytes on each card, and pinned host bytes, `open` takes.
+     static uint64_t main_bytes(const Dims& d);
+@@ -50,7 +46,6 @@ public:
+     PeerShare& operator=(const PeerShare&) = delete;
+ 
+     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+-    const Dims& dims() const;
+ 
+     /// One launch as the caller's steps see it (second card).
+     struct Launch {
+@@ -105,9 +100,8 @@ public:
+     };
+     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
+     bool can_reduce(int n_tokens) const;
+-    /// Maximum experts `prepare` can stage ahead across all staging buffers (`stage_bufs * stage_experts`).
+-    /// When `n_tokens > 0`, estimates the staging capacity available at that chunk size (including on-demand buffers).
+-    int stage_capacity(int n_tokens = 0) const;
++    /// Maximum experts `prepare` can stage ahead across all staging buffers (`stage_bufs * launch_experts`).
++    int stage_capacity() const;
+     /// Frees any temporary peer-side reduction buffer so idle / decode paths retain full free VRAM.
+     void release_reduce();
+     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
+@@ -122,10 +116,6 @@ public:
+     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
+     /// issued (a thread of its own issues them). False when one of them failed.
+     bool join(void* stream, std::string& err);
+-    /// Main-card event recorded when the last `run`'s return transfer into main-card memory completes (opaque cudaEvent_t).
+-    void* done_event() const;
+-    /// True when verified main-to-peer P2P transfers are active (false on the mapped-host fallback).
+-    bool p2p_active() const;
+ 
+ private:
+     struct Impl;
+diff --git a/src/core/expert_tier.cpp b/src/core/expert_tier.cpp
+index 3245b9f4f..149f81f39 100644
+--- a/src/core/expert_tier.cpp
++++ b/src/core/expert_tier.cpp
+@@ -852,7 +852,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
+     const prefill::PeerShare* sh = share_for(layer);
+     const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
+     const double blob = (double) s_.layers[(size_t) layer].blob_bytes;
+-    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity(tokens) * blob / r.link1 : 0.0;
++    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity() * blob / r.link1 : 0.0;
+     const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
+     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
+                               act_bytes, out_cap, peer_lead);
+@@ -895,7 +895,6 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
+     d.max_tokens = s_.share_max_tokens;
+     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
+     d.n_expert = n_expert_;
+-    d.peer_reserve_bytes = (size_t) ((uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20);
+     int main_dev = 0;
+     cudaGetDevice(&main_dev);
+     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
+diff --git a/src/core/expert_tier_ram.cpp b/src/core/expert_tier_ram.cpp
+index b3cc288c2..cca5e7ba0 100644
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -370,7 +370,6 @@ bool ExpertTier::attach(std::string& err) {
+     promoted_ = 0;
+     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
+     open_fetch_scratch();
+-    for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
+     return true;
+ }
+ 
+diff --git a/src/core/expert_tier_share.cpp b/src/core/expert_tier_share.cpp
+deleted file mode 100644
+index bd5efab1e..000000000
+--- a/src/core/expert_tier_share.cpp
++++ /dev/null
+@@ -1,103 +0,0 @@
+-// src/core/expert_tier_share.cpp - post-pinning prompt PeerShare sizing on second cards.
+-#include "basalt/core/expert_tier.hpp"
+-
+-#include "basalt/log.hpp"
+-#include "basalt/platform/memory.hpp"
+-#include "basalt/prefill/moe_mmq.hpp"
+-
+-#include <algorithm>
+-#include <cstdint>
+-#include <memory>
+-#include <string>
+-
+-namespace basalt::core {
+-
+-// Re-sizes second card `card`'s prompt share strictly within post-pinning / post-slot / post-scratch free VRAM,
+-// preserving the card's configured peer reserve and headroom for the on-demand FP32 reduction buffer so decode slots
+-// and fetch scratch are never reduced.
+-void ExpertTier::tune_share(size_t card) {
+-    if (card >= shares_.size() || !shares_[card] || !s_.share_max_tokens || !s_.share_stride) return;
+-    const prefill::PeerShare::Dims base_d = shares_[card]->dims();
+-    const uint64_t base_peer = prefill::PeerShare::peer_bytes(base_d);
+-    const uint64_t base_host = prefill::PeerShare::host_bytes(base_d);
+-    const uint64_t free_b = peers_[card]->room();
+-    const uint64_t peer_res = (uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20;
+-    const uint64_t prefill_keep = card < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[card]) : 0;
+-    // Leave 32 MiB reduction headroom plus 48 MiB for lazy CUDA module and decode-graph allocations on the second card.
+-    const uint64_t acc_keep = (uint64_t) s_.share_max_tokens * (uint64_t) s_.n_embd * 4 + (80ull << 20);
+-    const uint64_t vram_budget = core::policy::peer_share_tune_budget(free_b, base_peer, peer_res, acc_keep, prefill_keep);
+-    platform::HostMemory hm;
+-    const uint64_t host_avail = platform::host_available_memory(hm) ? hm.pinnable : 0;
+-    const uint64_t host_reserve = platform::ram_reserve() + (1ull << 30);
+-
+-    const int max_lexp = std::min(prefill::mmq::kGatherGroupMax, std::max(base_d.launch_experts, n_expert_));
+-    auto make_cand = [&](int lexp, int sexp, int64_t lrows, int sbufs, int bufs) {
+-        prefill::PeerShare::Dims d = base_d;
+-        d.launch_experts = std::min(lexp, max_lexp);
+-        d.stage_experts = std::min(sexp, d.launch_experts);
+-        d.launch_rows = lrows;
+-        d.stage_bufs = std::clamp(sbufs, 1, prefill::PeerShare::kMaxStageBufs);
+-        d.bufs = std::clamp(bufs, 2, prefill::PeerShare::kMaxBufs);
+-        d.group_bytes = (size_t) s_.share_stride * (size_t) d.stage_experts;
+-        d.fused_act = true;
+-        d.reduce_primary = true;
+-        d.peer_reserve_bytes = (size_t) (peer_res + prefill_keep);
+-        return d;
+-    };
+-    auto fits = [&](const prefill::PeerShare::Dims& d) {
+-        if (prefill::PeerShare::peer_bytes(d) > vram_budget) return false;
+-        const uint64_t hb = prefill::PeerShare::host_bytes(d);
+-        const uint64_t extra_h = hb > base_host ? hb - base_host : 0;
+-        return extra_h == 0 || (host_avail > host_reserve && host_avail - host_reserve >= extra_h);
+-    };
+-
+-    prefill::PeerShare::Dims best = base_d;
+-    bool upgraded = false;
+-    struct Cand { int lexp; int sexp; int64_t lrows; int sbufs; int bufs; };
+-    const Cand ladder[] = {
+-        {16, 8, 4096, 4, 3},
+-        {16, 6, 4096, 4, 3},
+-        {16, 6, 4096, 3, 3},
+-        {16, 4, 4096, 3, 3},
+-        {16, 3, 4096, 2, 3},
+-        {16, 4, 3072, 2, 3},
+-        {16, 3, 3072, 2, 3},
+-        {16, 6, 2048, 2, 3},
+-        {16, 4, 2048, 2, 3},
+-        {16, 3, 2048, 2, 3},
+-    };
+-    for (const Cand& c : ladder) {
+-        const prefill::PeerShare::Dims d = make_cand(c.lexp, c.sexp, c.lrows, c.sbufs, c.bufs);
+-        if (fits(d)) {
+-            best = d;
+-            upgraded = true;
+-            break;
+-        }
+-    }
+-    const int dev = peers_[card]->device();
+-    if (!upgraded) {
+-        basalt::log::info(s_.area.c_str(),
+-                          "peer GPU %d prompt share: keeping default (post-pin free %.0f MiB, budget %.0f MiB)",
+-                          dev, (double) free_b / 1048576.0, (double) vram_budget / 1048576.0);
+-        return;
+-    }
+-
+-    shares_[card].reset();
+-    auto share = std::make_unique<prefill::PeerShare>();
+-    std::string ignore;
+-    if (share->open(device_, dev, best, ignore)) {
+-        shares_[card] = std::move(share);
+-        basalt::log::info(s_.area.c_str(),
+-                          "peer GPU %d prompt share: %d launch x %lld rows, %d RAM x %d stage bufs (cap %d), %d host bufs "
+-                          "(%.0f MiB of %.0f MiB budget, %.0f MiB free)",
+-                          dev, best.launch_experts, (long long) best.launch_rows, best.stage_experts, best.stage_bufs,
+-                          shares_[card]->stage_capacity(), best.bufs,
+-                          (double) prefill::PeerShare::peer_bytes(best) / 1048576.0,
+-                          (double) vram_budget / 1048576.0, (double) peers_[card]->room() / 1048576.0);
+-    } else {
+-        auto fallback = std::make_unique<prefill::PeerShare>();
+-        if (fallback->open(device_, dev, base_d, ignore)) shares_[card] = std::move(fallback);
+-    }
+-}
+-
+-}  // namespace basalt::core
+diff --git a/src/models/deepseek41/prefill_ffn.cpp b/src/models/deepseek41/prefill_ffn.cpp
+index e296a5d5f..40d6970cb 100644
+--- a/src/models/deepseek41/prefill_ffn.cpp
++++ b/src/models/deepseek41/prefill_ffn.cpp
+@@ -261,9 +261,9 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
+         if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+             ahead_ = start_ahead();
+             if (ahead_) {
+-                const int lim =
+-                    (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? 0 : -1;
+-                while (can_issue_next(lim))
++                const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
++                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
++                while (issued_ < target)
+                     if (!issue_next(err)) return false;
+             }
+         }
+diff --git a/src/models/deepseek41/prefill_ffn_ahead.cpp b/src/models/deepseek41/prefill_ffn_ahead.cpp
+index 910d25972..086b09c6d 100644
+--- a/src/models/deepseek41/prefill_ffn_ahead.cpp
++++ b/src/models/deepseek41/prefill_ffn_ahead.cpp
+@@ -42,18 +42,10 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
+     sl.zero_copy = el.gu_type != GGML_TYPE_NVFP4 && el.d_type != GGML_TYPE_NVFP4 && direct_weights(el, g_);
+     const int n_ff = g_.n_ff_exp;
+     const float limit = g_.clamp_exp[(size_t) il];
+-    if ((n_ff % 4) == 0) {
+-        sl.act_quant = [n_ff, limit, el](const float* gu, void* hq, const prefill::PeerShare::Launch& l, void* stream) {
+-            const prefill::mmq::ClampedTails tails =
+-                clamped_tails_of(el, nullptr, l.stage + staged_stride(el) * (size_t) l.q0, l.bounds, l.n);
+-            prefill::mmq::swiglu_clamped_quantize(gu, nullptr, hq, el.d_type, l.rows, n_ff, limit, stream, &tails);
+-        };
+-    } else {
+-        sl.act = [n_ff, limit, el](const float* gu, float* h, const prefill::PeerShare::Launch& l, void* stream) {
+-            const ExpertTails tails = tails_of(el, l.stage + staged_stride(el) * (size_t) l.q0, l.bounds, l.n);
+-            swiglu_split_clamped(gu, h, l.rows, n_ff, limit, stream, &tails);
+-        };
+-    }
++    sl.act = [n_ff, limit, el](const float* gu, float* h, const prefill::PeerShare::Launch& l, void* stream) {
++        const ExpertTails tails = tails_of(el, l.stage + staged_stride(el) * (size_t) l.q0, l.bounds, l.n);
++        swiglu_split_clamped(gu, h, l.rows, n_ff, limit, stream, &tails);
++    };
+     return sl;
+ }
+ 
+@@ -440,8 +432,6 @@ bool PrefillFfnImpl::start_ahead() {
+     pf_failed_ = false;
+     pf_stop_ = false;
+     issued_ = consumed_ = 0;
+-    ahead_blob_issued_ = 0;
+-    std::fill(std::begin(ahead_slot_owner_), std::end(ahead_slot_owner_), -1);
+     if (pf_base_.back() > 0) {
+         pf_on_ = true;
+         pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+@@ -494,9 +484,9 @@ bool PrefillFfnImpl::ahead_buffers() {
+     if (ahead_ready_) return true;
+     const size_t E = (size_t) cap_ * g_.n_used;
+     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
+-    if (!ahead_pool_ && !dev(ahead_pool_, slot_ * kAheadBlobs)) return false;
+     for (Stage& b : dstage_) {
+-        if ((!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
++        if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
++            (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
+             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
+             (!b.h_w_gu && !pin(b.h_w_gu, kStageExperts * sizeof(void*))) ||
+             (!b.h_w_dn && !pin(b.h_w_dn, kStageExperts * sizeof(void*))) ||
+@@ -508,43 +498,12 @@ bool PrefillFfnImpl::ahead_buffers() {
+     return true;
+ }
+ 
+-int PrefillFfnImpl::group_copy_blobs(int64_t seq) const {
+-    const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
+-    const int l = (int) (seq / G), g = (int) (seq % G);
+-    const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
+-    if (!direct_weights(el, g_)) {
+-        const int off = (int) (ahead_blob_issued_ % kAheadBlobs);
+-        const int pad = (off + kStageExperts > kAheadBlobs) ? (kAheadBlobs - off) : 0;
+-        return pad + kStageExperts;
+-    }
+-    int need = 0;
+-    for (int q = 0; q < kStageExperts; ++q) {
+-        const int e = g * kStageExperts + q;
+-        if (e >= g_.n_expert) break;
+-        if (on_peer_[(size_t) l][(size_t) e]) continue;
+-        if (tier_->locate(l, e).dev) continue;
+-        ++need;
+-    }
+-    return need;
+-}
+-
+-bool PrefillFfnImpl::can_issue_next(int max_layer) const {
+-    const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
+-    if (issued_ >= (int64_t) run_layers_ * G) return false;
+-    if (max_layer >= 0 && (int) (issued_ / G) > max_layer) return false;
+-    if (issued_ - consumed_ >= kAheadDesc) return false;
+-    const int need = group_copy_blobs(issued_);
+-    const int64_t in_use = issued_ > consumed_ ? (ahead_blob_issued_ - dstage_[consumed_ % kAheadDesc].blob_lo) : 0;
+-    return in_use + need <= kAheadBlobs;
+-}
+-
+-// Starts the copies of the next group of experts (in layer order) into the shared ahead pool; VRAM and peer experts
+-// consume zero pool slots in zero-copy mode so the copy stream stays busy across attention without extra VRAM.
++// Starts the copies of the next group of experts (in layer order) into its slot; they depend on no routing. VRAM
++// experts execute in place via w_gu/w_dn pointer tables with no D2D copy; the second card's experts stay where they are.
+ bool PrefillFfnImpl::issue_next(std::string& err) {
+     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
+-    const int64_t seq = issued_;
+-    const int l = (int) (seq / G), g = (int) (seq % G);   // the card's layer, in its order
+-    Stage& D = dstage_[seq % kAheadDesc];
++    const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
++    Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
+     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
+     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+     const bool zero_copy = direct_weights(el, g_);
+@@ -553,29 +512,8 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
+         for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
+             if (const int32_t i = pf_idx_[(size_t) l][(size_t) (g * kStageExperts + q)]; i >= 0) last = pf_base_[(size_t) l] + i;
+     if (last >= 0 && !wait_ready(last, err)) return false;
+-    const int need = group_copy_blobs(seq);
+-    if (seq >= kAheadDesc) {
+-        cudaEventSynchronize(D.copied);
+-        cudaStreamWaitEvent(copy_, D.done, 0);
+-    }
+-    int64_t wait_seq = -1;
+-    for (int k = 0; k < need; ++k) {
+-        const int64_t owner = ahead_slot_owner_[(ahead_blob_issued_ + k) % kAheadBlobs];
+-        if (owner > wait_seq) wait_seq = owner;
+-    }
+-    if (wait_seq >= 0 && seq - wait_seq < kAheadDesc)
+-        cudaStreamWaitEvent(copy_, dstage_[wait_seq % kAheadDesc].done, 0);
+-    D.blob_lo = ahead_blob_issued_;
+-    D.blob_hi = ahead_blob_issued_ + need;
+-    int64_t cursor = D.blob_lo;
+-    if (!zero_copy) {
+-        const int off = (int) (D.blob_lo % kAheadBlobs);
+-        const int base = (off + kStageExperts > kAheadBlobs) ? 0 : off;
+-        D.blobs = ahead_pool_ + (size_t) base * slot_;
+-        for (int k = 0; k < kStageExperts; ++k) ahead_slot_owner_[base + k] = seq;
+-    } else {
+-        D.blobs = nullptr;
+-    }
++    cudaEventSynchronize(D.copied);
++    cudaStreamWaitEvent(copy_, D.done, 0);
+     int nq = 0;
+     for (int q = 0; q < kStageExperts; ++q) {
+         const int e = g * kStageExperts + q;
+@@ -586,32 +524,26 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
+             D.h_w_dn[q] = nullptr;
+             continue;
+         }
++        uint8_t* dst = D.blobs + staged_stride(el) * (size_t) q;
+         const core::ExpertTier::Source src = tier_->locate(l, e);
+         if (src.dev && zero_copy) {
+             D.h_w_gu[q] = src.dev;
+             D.h_w_dn[q] = (const uint8_t*) src.dev + L.down_off;
+-            continue;
+-        }
+-        uint8_t* dst = nullptr;
+-        if (zero_copy) {
+-            const int s_idx = (int) (cursor++ % kAheadBlobs);
+-            dst = ahead_pool_ + (size_t) s_idx * slot_;
+-            ahead_slot_owner_[s_idx] = seq;
+-        } else {
+-            dst = D.blobs + staged_stride(el) * (size_t) q;
+-        }
+-        if (src.dev) {
++        } else if (src.dev) {
+             cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
++            D.h_w_gu[q] = dst;
++            D.h_w_dn[q] = dst + L.down_off;
+         } else if (src.pinned) {
+             cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
++            D.h_w_gu[q] = dst;
++            D.h_w_dn[q] = dst + L.down_off;
+         } else {
+-            const int64_t pf_seq = pf_base_[(size_t) l] + pf_idx_[(size_t) l][(size_t) e];
+-            cudaMemcpyAsync(dst, ring_ + (size_t) (pf_seq % ring_pieces_) * slot_, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
++            const int64_t seq = pf_base_[(size_t) l] + pf_idx_[(size_t) l][(size_t) e];
++            cudaMemcpyAsync(dst, ring_ + (size_t) (seq % ring_pieces_) * slot_, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
++            D.h_w_gu[q] = dst;
++            D.h_w_dn[q] = dst + L.down_off;
+         }
+-        D.h_w_gu[q] = dst;
+-        D.h_w_dn[q] = dst + L.down_off;
+     }
+-    ahead_blob_issued_ = D.blob_hi;
+     if (zero_copy && nq > 0) {
+         cudaMemcpyAsync(D.w_gu, D.h_w_gu, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
+         cudaMemcpyAsync(D.w_dn, D.h_w_dn, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
+@@ -719,17 +651,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
+     cudaEventRecord(h_done_[buf], st);
+ 
+     const bool zero_copy = direct_weights(el, g_);
+-    const bool defer_next = !peer.empty() && peer_acc != nullptr && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
+-    const int tl_cur = il - tier_lo_;
+-    // On large-token layers where copy_ has slack, hold the next layer's H2D copies behind PeerShare::done_event() so
+-    // the reduced return transfer into main-card memory gets uncontested PCIe RX bandwidth.
+-    const int lim_layer = defer_next ? tl_cur : -1;
+     if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+ 
+     for (int g = 0; g < G; ++g) {
+         while (issued_ <= consumed_)
+             if (!issue_next(err)) return false;
+-        Stage& D = dstage_[consumed_ % kAheadDesc];
++        Stage& D = dstage_[consumed_ % prefillp::kAheadSlots];
+         const int e0 = g * kStageExperts;
+         cudaStreamWaitEvent(st, D.copied, 0);
+         for (const Range& rg : granges[(size_t) g]) {
+@@ -738,7 +665,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
+             const int32_t* const bnd_d = bnd_all_ + rg.bnd_off;
+             const int32_t* tk = tok_all_ + start[(size_t) q0];
+             const int32_t* pr = ident_ + start[(size_t) q0];
+-            uint8_t* blobs = zero_copy ? nullptr : (D.blobs + staged_stride(el) * (size_t) (q0 - e0));
++            uint8_t* blobs = D.blobs + staged_stride(el) * (size_t) (q0 - e0);
+             const void* const* w_gu = zero_copy ? (D.w_gu + (q0 - e0)) : nullptr;
+             const void* const* w_dn = zero_copy ? (D.w_dn + (q0 - e0)) : nullptr;
+             mmq::gather_q8(xq_tok_, T, tk, xq1_, rows, g_.n_embd, st);
+@@ -779,21 +706,10 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
+         }
+         cudaEventRecord(D.done, st);
+         ++consumed_;
+-        while (can_issue_next(lim_layer))
+-            if (!issue_next(err)) return false;
+-    }
+-    if (!peer.empty() && !active_share(tl_cur)->join(st, err)) return false;
+-    if (defer_next) {
+-        if (void* ev = active_share(tl_cur)->done_event())
+-            cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
+-        const int next_lim =
+-            (tl_cur + 1 < run_layers_ &&
+-             (int64_t) layer_tokens_[(size_t) (tl_cur + 1)] * (int64_t) g_.n_embd * 4 >= (128ll << 20))
+-                ? (tl_cur + 1)
+-                : -1;
+-        while (can_issue_next(next_lim))
++        while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+             if (!issue_next(err)) return false;
+     }
++    if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
+     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
+     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
+         stop_prefetch();                                       // read of it queued for the other card's turn
+diff --git a/src/models/deepseek41/prefill_ffn_internal.hpp b/src/models/deepseek41/prefill_ffn_internal.hpp
+index 4f23953a8..64a956c04 100644
+--- a/src/models/deepseek41/prefill_ffn_internal.hpp
++++ b/src/models/deepseek41/prefill_ffn_internal.hpp
+@@ -192,8 +192,6 @@ private:
+     void release_done(bool wait_oldest);
+     bool wait_ready(int64_t seq, std::string& err);
+     bool ahead_buffers();
+-    int group_copy_blobs(int64_t seq) const;
+-    bool can_issue_next(int max_layer = -1) const;
+     bool issue_next(std::string& err);
+     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
+                       std::string& err, cudaEvent_t input_ready);
+@@ -236,7 +234,6 @@ private:
+         const void **w_gu = nullptr, **w_dn = nullptr;
+         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
+         cudaEvent_t copied = nullptr, done = nullptr;
+-        int64_t blob_lo = 0, blob_hi = 0;
+     };
+     Stage stage_[2];
+     prefillp::EarlyExperts early_;
+@@ -251,13 +248,8 @@ private:
+     int run_layers_ = 0;
+     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
+     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
+-    static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
+-    static constexpr int kAheadDesc = 24;
+     int64_t issued_ = 0, consumed_ = 0;
+-    uint8_t* ahead_pool_ = nullptr;
+-    Stage dstage_[kAheadDesc];
+-    int64_t ahead_blob_issued_ = 0;
+-    int64_t ahead_slot_owner_[kAheadBlobs] = {};
++    Stage dstage_[prefillp::kAheadSlots];
+     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
+     // read-ahead of the experts that only the file has
+     std::thread pf_th_;
+diff --git a/src/prefill/peer_share.cpp b/src/prefill/peer_share.cpp
+index eb8cfcbcb..474d68363 100644
+--- a/src/prefill/peer_share.cpp
++++ b/src/prefill/peer_share.cpp
+@@ -1,137 +1,372 @@
+ // src/prefill/peer_share.cpp - multi-GPU: a second card's share of a prompt chunk's routed experts.
+ //
+-// Per layer the main card quantizes the activations and moves them to the second card directly over peer-to-peer DMA
+-// when enabled (falling back to mapped host memory otherwise). A layer's experts are staged in groups of at most
+-// launch_experts, a new one also where the caller starts one (group i in staging buffer i % stage_bufs), each group's
+-// rows run in launches of at most launch_rows rows (launch j in buffer set j % bufs), and up to four streams carry them:
++// Per layer the main card quantizes the activations into mapped host memory. A layer's experts are staged in groups of
++// at most launch_experts, a new one also where the caller starts one (group i in staging buffer i % stage_bufs), each group's
++// rows run in launches of at most launch_rows rows (launch j in buffer set j % bufs), and four streams carry them:
+ //   stage    (second card): a group's blobs into its staging buffer (copies device-to-device or over its own link, or
+ //                           the caller's staging); the first groups of a layer whose experts are known early start before
+ //                           its routing (`prepare`);
+-//   products (second card): gather each launch's rows locally (copying activations from mapped host memory first when
+-//                           peer access is unavailable), gate/up, the caller's step, down (or the caller's products);
+-//   out      (second card): copy result rows into mapped host memory;
+-//   rows     (main card):   a kernel on a high-priority stream reads result rows from mapped host memory so neither
+-//                           activations nor rows queue behind expert copies on the main card's copy engine.
++//   products (second card): copy the layer's activations once to device memory, gather each launch's rows locally,
++//                           gate/up, the caller's step, down (or the caller's products);
++//   out      (second card): copy the result rows into mapped host memory;
++//   rows     (main card):   a kernel on a high-priority stream reads them into the caller's block. Neither the activations
++//                           nor the rows queue behind the expert copies on a copy engine.
+ // Events order the reuse of each buffer, so no host thread waits; the host's per-layer tables alternate between two sets,
+ // which the caller's next-but-one layer may rewrite only after `join` (each layer starts after the main card's stream
+ // reached it).
+-#include "peer_share_internal.hpp"
++#include "basalt/prefill/peer_share.hpp"
+ 
+-#include "basalt/core/card_link.hpp"
++#include "basalt/core/alloc_granule.hpp"
++#include "basalt/core/on_device.hpp"
+ #include "basalt/kernels/elementwise.hpp"
++#include "basalt/prefill/moe_mmq.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
+ 
+ namespace basalt::prefill {
+-using namespace peer_share_detail;
+ namespace {
+ 
+-// The groups of `experts`: [first, end) runs of at most `per` experts (and at most `ram_per` staged RAM experts when
+-// `zero_copy` reads peer-resident experts in place), a new one also at an expert that starts one.
+-std::vector<std::pair<size_t, size_t>> cut_groups(const std::vector<PeerShare::Expert>& experts, int per, int ram_per,
+-                                                  bool zero_copy) {
++// The main card quantizes a layer's activations this many rows at a time into its own memory and its copy engine moves
++// them to the host: a kernel writing to mapped host memory would hold the main card's SMs for the whole transfer.
++constexpr int64_t kQuantRows = 2048;
++// Free device memory left untouched on the second card when allocating an on-demand FP32 reduction accumulator.
++constexpr uint64_t kReduceHeadroom = 32ull << 20;
++
++int64_t max_launches(const PeerShare::Dims& d) {
++    // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
++    return (d.max_rows + d.launch_rows - 1) / d.launch_rows + d.n_expert + 1;
++}
++
++// The groups of `experts`: [first, end) runs of at most `per` experts, a new one also at an expert that starts one.
++std::vector<std::pair<size_t, size_t>> cut_groups(const std::vector<PeerShare::Expert>& experts, int per) {
+     std::vector<std::pair<size_t, size_t>> g;
+-    int ram_in = 0;
+-    for (size_t i = 0; i < experts.size(); ++i) {
+-        const int is_ram = (!zero_copy || !experts[i].on_peer) ? 1 : 0;
+-        const bool start = g.empty() || experts[i].group || (i - g.back().first == (size_t) per) ||
+-                           (ram_per > 0 && ram_in + is_ram > ram_per);
+-        if (start) {
+-            g.push_back({i, i + 1});
+-            ram_in = is_ram;
+-        } else {
+-            g.back().second = i + 1;
+-            ram_in += is_ram;
+-        }
+-    }
++    for (size_t i = 0; i < experts.size(); ++i)
++        if (g.empty() || experts[i].group || i - g.back().first == (size_t) per) g.push_back({i, i + 1});
++        else g.back().second = i + 1;
+     return g;
+ }
+ 
+ }  // namespace
+ 
+-// Queues the copies of `blobs` into staging buffer `b`, once the last group there is done.
+-void PeerShare::Impl::stage_group(const Layer& L, const std::vector<std::pair<const uint8_t*, bool>>& blobs, int b) {
+-    const core::OnDevice od(peer);
+-    note_err(cudaStreamWaitEvent(s_stage, ev_free[b], 0));
+-    if (L.stage) {
+-        L.stage(blobs, stage[b], s_stage);
+-        note_err(cudaGetLastError());
+-    } else if (use_zero_copy(L, blobs.size())) {
+-        mmq::GatherGroup gg;
+-        gg.first = 0;
+-        gg.n = (int) blobs.size();
+-        size_t slot = 0;
+-        for (size_t i = 0; i < blobs.size(); ++i) {
+-            if (blobs[i].second) {
+-                gg.blob[i] = blobs[i].first;
+-            } else {
+-                uint8_t* dst_b = stage[b] + L.stride * slot++;
+-                note_err(cudaMemcpyAsync(dst_b, blobs[i].first, L.blob_bytes, cudaMemcpyHostToDevice, s_stage));
+-                gg.blob[i] = dst_b;
++struct PeerShare::Impl {
++    int main = -1, peer = -1;
++    Dims d;
++    std::vector<void*> dev_peer, host;
++    // main card
++    cudaStream_t s_main = nullptr, s_rows = nullptr;
++    cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_end = nullptr, ev_rows[kMaxBufs] = {};
++    // second card
++    cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
++    cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
++    cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
++    std::vector<cudaEvent_t> ev_staged, ev_free;
++    std::vector<uint8_t*> stage;
++    std::vector<const void**> w_ptrs;
++    void* d_act = nullptr;
++    void* xq = nullptr;
++    void* hq = nullptr;
++    float *gu = nullptr, *h = nullptr, *out[kMaxBufs] = {};
++    float* w_dev = nullptr;
++    float* d_acc = nullptr;                 // on-demand peer-side [n_tokens, n_embd] accumulator (freed by release_reduce)
++    size_t d_acc_bytes = 0;
++    int32_t *ident = nullptr, *tok_dev = nullptr, *pair_dev = nullptr, *bounds_dev = nullptr;
++    std::unique_ptr<mmq::Context> ctx;
++    // pinned, portable; the activations and rows mapped too
++    void* hxq = nullptr;
++    float* hw = nullptr;
++    void* dxq = nullptr;                    // main card: kQuantRows rows of q8_1 on their way to hxq
++    float* hrows[kMaxBufs] = {};
++    int32_t *tok_h[2] = {}, *pair_h[2] = {}, *bounds_h[2] = {};
++    int set = 0;
++    uint64_t launch = 0, group = 0;
++    cudaError_t err = cudaSuccess;          // the worker's last error, read after `drain`
++    // groups of the next run staged by `prepare`: how many, the first one's number, its blobs
++    int prepared = 0;
++    uint64_t prepared_at = 0;
++    std::vector<const uint8_t*> prepared_blobs;
++    std::vector<uint32_t> tok_stamp;
++    uint32_t tok_gen = 0;
++
++    // The second card's calls are issued by a thread of its own: when its queues are full a call waits, and the main card's
++    // thread must not.
++    std::thread worker;
++    std::mutex mu;
++    std::condition_variable cv;
++    std::deque<std::function<void()>> jobs;
++    bool busy = false, quit = false;
++
++    void post(std::function<void()> f) {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            jobs.push_back(std::move(f));
++        }
++        cv.notify_all();
++    }
++    void drain() {
++        std::unique_lock<std::mutex> lk(mu);
++        cv.wait(lk, [&] { return jobs.empty() && !busy; });
++    }
++    void work() {
++        cudaSetDevice(peer);
++        for (;;) {
++            std::function<void()> f;
++            {
++                std::unique_lock<std::mutex> lk(mu);
++                cv.wait(lk, [&] { return quit || !jobs.empty(); });
++                if (jobs.empty()) return;
++                f = std::move(jobs.front());
++                jobs.pop_front();
++                busy = true;
+             }
++            f();
++            {
++                std::lock_guard<std::mutex> lk(mu);
++                busy = false;
++            }
++            cv.notify_all();
+         }
+-        mmq::point_group(gg, L.up_at, L.down_off, w_ptrs[b], s_stage);
+-        note_err(cudaGetLastError());
+-    } else {
+-        for (size_t i = 0; i < blobs.size(); ++i)
+-            note_err(cudaMemcpyAsync(stage[b] + L.stride * i, blobs[i].first, L.blob_bytes,
+-                                     blobs[i].second ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s_stage));
+     }
+-    note_err(cudaEventRecord(ev_staged[b], s_stage));
+-    flush_stream(s_stage);
+-}
+ 
+-// The MMQ products of one launch, its rows gathered out of the layer's q8_1 activations.
+-void PeerShare::Impl::products(const Layer& L, const Launch& l, int sb, int b, bool wait_out, cudaStream_t ps) {
+-    mmq::gather_q8(l.act, l.n_tokens, l.tok, xq, l.rows, d.n_embd, ps);
+-    const bool zc = use_zero_copy(L, (size_t) d.launch_experts);
+-    mmq::Product p;
+-    p.w = zc ? nullptr : (l.stage + L.gu_stride * (size_t) l.q0);
+-    p.w_ptrs = zc ? (w_ptrs[sb] + l.q0) : nullptr;
+-    p.type = L.gu_type;
+-    p.w_rows = 2 * d.n_ff;
+-    p.w_cols = d.n_embd;
+-    p.expert_bytes = L.gu_stride;
+-    p.n = l.n;
+-    p.xq = xq;
+-    p.bounds = l.bounds;
+-    p.ids = ident;
+-    p.total_rows = l.rows;
+-    p.max_rows = l.max_rows;
+-    p.dst = gu;
+-    p.ld_dst = p.w_rows;
+-    if (L.up_type >= 0 && L.up_type != L.gu_type) {   // gate rows, then up rows of their own type
+-        p.w_rows = d.n_ff;
++    void note_err(cudaError_t e) {
++        if (e != cudaSuccess && err == cudaSuccess) err = e;
++    }
++    void flush_stream(cudaStream_t s) {
++        const cudaError_t q = cudaStreamQuery(s);
++        if (q != cudaSuccess && q != cudaErrorNotReady) note_err(q);
++    }
++
++    bool use_zero_copy(const Layer& L, size_t count) const {
++        return L.zero_copy && !L.stage && count <= (size_t) mmq::kGatherGroupMax;
++    }
++
++    // Queues the copies of `blobs` into the staging buffer of group number `gi`, once the last group there is done.
++    void stage_group(const Layer& L, const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint64_t gi) {
++        const int b = (int) (gi % (uint64_t) d.stage_bufs);
++        const core::OnDevice od(peer);
++        note_err(cudaStreamWaitEvent(s_stage, ev_free[b], 0));
++        if (L.stage) {
++            L.stage(blobs, stage[b], s_stage);
++            note_err(cudaGetLastError());
++        } else if (use_zero_copy(L, blobs.size())) {
++            mmq::GatherGroup gg;
++            gg.first = 0;
++            gg.n = (int) blobs.size();
++            for (size_t i = 0; i < blobs.size(); ++i) {
++                if (blobs[i].second) {
++                    gg.blob[i] = blobs[i].first;
++                } else {
++                    uint8_t* dst_b = stage[b] + L.stride * i;
++                    note_err(cudaMemcpyAsync(dst_b, blobs[i].first, L.blob_bytes, cudaMemcpyHostToDevice, s_stage));
++                    gg.blob[i] = dst_b;
++                }
++            }
++            mmq::point_group(gg, L.up_at, L.down_off, w_ptrs[b], s_stage);
++            note_err(cudaGetLastError());
++        } else {
++            for (size_t i = 0; i < blobs.size(); ++i)
++                note_err(cudaMemcpyAsync(stage[b] + L.stride * i, blobs[i].first, L.blob_bytes,
++                                         blobs[i].second ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s_stage));
++        }
++        note_err(cudaEventRecord(ev_staged[b], s_stage));
++        flush_stream(s_stage);
++    }
++
++    // The MMQ products of one launch, its rows gathered out of the layer's q8_1 activations.
++    void products(const Layer& L, const Launch& l, int sb, int b, bool wait_out, cudaStream_t ps) {
++        mmq::gather_q8(l.act, l.n_tokens, l.tok, xq, l.rows, d.n_embd, ps);
++        const bool zc = use_zero_copy(L, (size_t) d.launch_experts);
++        mmq::Product p;
++        p.w = zc ? nullptr : (l.stage + L.gu_stride * (size_t) l.q0);
++        p.w_ptrs = zc ? (w_ptrs[sb] + l.q0) : nullptr;
++        p.type = L.gu_type;
++        p.w_rows = 2 * d.n_ff;
++        p.w_cols = d.n_embd;
++        p.expert_bytes = L.gu_stride;
++        p.n = l.n;
++        p.xq = xq;
++        p.bounds = l.bounds;
++        p.ids = ident;
++        p.total_rows = l.rows;
++        p.max_rows = l.max_rows;
++        p.dst = gu;
++        p.ld_dst = p.w_rows;
++        if (L.up_type >= 0 && L.up_type != L.gu_type) {   // gate rows, then up rows of their own type
++            p.w_rows = d.n_ff;
++            ctx->run(p, ps);
++            if (zc) p.w_ptrs = w_ptrs[sb] + mmq::kGatherGroupMax + l.q0;
++            else p.w = (const uint8_t*) p.w + L.up_at;
++            p.type = L.up_type;
++            p.dst = gu + d.n_ff;
++        }
+         ctx->run(p, ps);
+-        if (zc) p.w_ptrs = w_ptrs[sb] + mmq::kGatherGroupMax + l.q0;
+-        else p.w = (const uint8_t*) p.w + L.up_at;
+-        p.type = L.up_type;
+-        p.dst = gu + d.n_ff;
++        if (L.act_quant) {
++            L.act_quant(gu, hq, l, ps);
++        } else {
++            L.act(gu, h, l, ps);
++            mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
++        }
++        if (wait_out) cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
++        mmq::Product q = p;
++        q.w = zc ? nullptr : (l.stage + L.down_off + L.d_stride * (size_t) l.q0);
++        q.w_ptrs = zc ? (w_ptrs[sb] + 2 * mmq::kGatherGroupMax + l.q0) : nullptr;
++        q.type = L.d_type;
++        q.w_rows = d.n_embd;
++        q.w_cols = d.n_ff;
++        q.expert_bytes = L.d_stride;
++        q.xq = hq;
++        q.dst = l.out;
++        q.ld_dst = d.n_embd;
++        ctx->run(q, ps);
++    }
++
++    bool ensure_reduce(size_t need) {
++        if (need == 0) return false;
++        if (d_acc_bytes >= need) return true;
++        drain();
++        const core::OnDevice od(peer);
++        if (s_prod) cudaStreamSynchronize(s_prod);
++        if (s_out) cudaStreamSynchronize(s_out);
++        if (d_acc) {
++            cudaFree(d_acc);
++            d_acc = nullptr;
++            d_acc_bytes = 0;
++        }
++        size_t free_b = 0, total_b = 0;
++        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + kReduceHeadroom) return false;
++        void* p = nullptr;
++        if (cudaMalloc(&p, need) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        d_acc = (float*) p;
++        d_acc_bytes = need;
++        return true;
+     }
+-    ctx->run(p, ps);
+-    if (L.act_quant) {
+-        L.act_quant(gu, hq, l, ps);
+-    } else {
+-        if (!ensure_act()) return;
+-        L.act(gu, h, l, ps);
+-        mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
++
++    void free_reduce() {
++        if (!d_acc) return;
++        drain();
++        const core::OnDevice od(peer);
++        if (s_prod) cudaStreamSynchronize(s_prod);
++        if (s_out) cudaStreamSynchronize(s_out);
++        cudaFree(d_acc);
++        d_acc = nullptr;
++        d_acc_bytes = 0;
+     }
+-    if (wait_out) cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
+-    mmq::Product q = p;
+-    q.w = zc ? nullptr : (l.stage + L.down_off + L.d_stride * (size_t) l.q0);
+-    q.w_ptrs = zc ? (w_ptrs[sb] + 2 * mmq::kGatherGroupMax + l.q0) : nullptr;
+-    q.type = L.d_type;
+-    q.w_rows = d.n_embd;
+-    q.w_cols = d.n_ff;
+-    q.expert_bytes = L.d_stride;
+-    q.xq = hq;
+-    q.dst = l.out;
+-    q.ld_dst = d.n_embd;
+-    ctx->run(q, ps);
+-}
++
++    ~Impl() {
++        if (worker.joinable()) {
++            {
++                std::lock_guard<std::mutex> lk(mu);
++                quit = true;
++            }
++            cv.notify_all();
++            worker.join();
++        }
++        if (main >= 0) {
++            const core::OnDevice od(main);
++            for (cudaStream_t s : {s_main, s_rows})
++                if (s) (void) cudaStreamQuery(s);
++        }
++        if (peer >= 0) {
++            const core::OnDevice od(peer);
++            for (cudaStream_t s : {s_stage, s_prod, s_out})
++                if (s) (void) cudaStreamQuery(s);
++            for (cudaStream_t s : {s_stage, s_prod, s_out})
++                if (s) cudaStreamSynchronize(s);
++        }
++        if (main >= 0) {
++            const core::OnDevice od(main);
++            for (cudaStream_t s : {s_main, s_rows})
++                if (s) cudaStreamSynchronize(s);
++        }
++        if (peer >= 0) {
++            const core::OnDevice od(peer);
++            for (cudaStream_t s : {s_stage, s_prod, s_out})
++                if (s) cudaStreamDestroy(s);
++            if (ev_xin) cudaEventDestroy(ev_xin);
++            if (ev_acc_out) cudaEventDestroy(ev_acc_out);
++            for (cudaEvent_t e : ev_staged)
++                if (e) cudaEventDestroy(e);
++            for (cudaEvent_t e : ev_free)
++                if (e) cudaEventDestroy(e);
++            for (int b = 0; b < kMaxBufs; ++b)
++                for (cudaEvent_t e : {ev_done[b], ev_out[b]})
++                    if (e) cudaEventDestroy(e);
++            ctx.reset();
++            if (d_acc) cudaFree(d_acc);
++            for (void* p : dev_peer) cudaFree(p);
++        }
++        if (main >= 0) {
++            const core::OnDevice od(main);
++            for (cudaStream_t s : {s_main, s_rows})
++                if (s) cudaStreamDestroy(s);
++            for (cudaEvent_t e : {ev_x, ev_xq, ev_end})
++                if (e) cudaEventDestroy(e);
++            for (cudaEvent_t e : ev_rows)
++                if (e) cudaEventDestroy(e);
++            if (dxq) cudaFree(dxq);
++        }
++        for (void* p : host) cudaFreeHost(p);
++    }
++};
+ 
+ PeerShare::PeerShare() = default;
+ PeerShare::~PeerShare() = default;
+ 
+-const PeerShare::Dims& PeerShare::dims() const { return m_->d; }
++// The buffers in one place, so that the sizes `open` takes and the ones the plans count are the same.
++template <class Peer, class Host>
++static void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
++    const int64_t R = d.launch_rows, G = max_launches(d);
++    host(d.act_bytes);                                               // hxq
++    host((size_t) d.max_rows * 4);                                   // hw
++    peer(d.act_bytes);                                               // d_act
++    for (int b = 0; b < d.stage_bufs; ++b) {
++        peer(d.group_bytes);                                         // stage
++        peer((size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*));   // w_ptrs
++    }
++    peer(mmq::q8_bytes(R, d.n_embd));                                // xq
++    for (int b = 0; b < d.bufs; ++b) {
++        peer((size_t) R * (size_t) d.n_embd * 4);                    // out
++        host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
++    }
++    peer((size_t) R * (size_t) d.n_ff * 2 * 4);                      // gu
++    peer((size_t) R * (size_t) d.n_ff * 4);                          // h
++    peer(mmq::q8_bytes(R, d.n_ff));                                  // hq
++    peer((size_t) R * 4);                                            // ident
++    peer((size_t) d.max_rows * 4);                                   // tok
++    peer((size_t) d.max_rows * 4);                                   // pair
++    peer((size_t) d.max_rows * 4);                                   // w_dev
++    peer((size_t) G * (size_t) (d.launch_experts + 1) * 4);          // bounds
++    for (int s = 0; s < 2; ++s) {
++        host((size_t) d.max_rows * 4);                               // tok
++        host((size_t) d.max_rows * 4);                               // pair
++        host((size_t) G * (size_t) (d.launch_experts + 1) * 4);      // bounds
++    }
++}
++
++uint64_t PeerShare::peer_bytes(const Dims& d) {
++    uint64_t sum = 0;
++    layout(d, [&](size_t b) { sum += (b + 255) / 256 * 256; }, [](size_t) {});
++    return sum;
++}
++
++uint64_t PeerShare::main_bytes(const Dims& d) {
++    return core::cuda_malloc_bytes(mmq::q8_bytes(kQuantRows, d.n_embd));
++}
++
++uint64_t PeerShare::host_bytes(const Dims& d) {
++    uint64_t sum = 0;
++    layout(d, [](size_t) {}, [&](size_t b) { sum += b; });
++    return sum;
++}
+ 
+ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::string& err) {
+     if (d.bufs < 2 || d.bufs > kMaxBufs || d.stage_bufs < 1 || d.stage_bufs > kMaxStageBufs) {
+@@ -140,31 +375,19 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
+     }
+     auto m = std::make_unique<Impl>();
+     m->d = d;
+-    m->stage_count = d.stage_bufs;
++    m->stage.assign((size_t) d.stage_bufs, nullptr);
++    m->w_ptrs.assign((size_t) d.stage_bufs, nullptr);
++    m->ev_staged.assign((size_t) d.stage_bufs, nullptr);
++    m->ev_free.assign((size_t) d.stage_bufs, nullptr);
+     bool ok = true;
+     std::vector<void*> pv, hv;
+     {
+         m->peer = peer_device;
+         const core::OnDevice od(peer_device);
+-        const size_t xq_i = 1 + 2 * (size_t) d.stage_bufs;
+-        const size_t out0_i = xq_i + 1;
+-        const size_t gu_i = out0_i + 1;
+-        const size_t hq_i = gu_i + (d.fused_act ? 1 : 2);
+-        size_t p_idx = 0;
+         layout(d, [&](size_t b) {
+             void* p = nullptr;
+-            if (ok && cudaMalloc(&p, b) == cudaSuccess) {
+-                pv.push_back(p);
+-                if (d.reduce_primary && p_idx == 0) m->d_act = p;
+-                else if (d.reduce_primary && p_idx == xq_i) m->xq = p;
+-                else if (d.reduce_primary && p_idx == out0_i) m->out[0] = (float*) p;
+-                else if (d.reduce_primary && p_idx == gu_i) m->gu = (float*) p;
+-                else if (d.reduce_primary && p_idx == hq_i) m->hq = p;
+-                else m->dev_peer.push_back(p);
+-            } else {
+-                ok = false;
+-            }
+-            ++p_idx;
++            if (ok && cudaMalloc(&p, b) == cudaSuccess) pv.push_back(p), m->dev_peer.push_back(p);
++            else ok = false;
+         }, [](size_t) {});
+         ok = ok && cudaStreamCreateWithFlags(&m->s_stage, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaStreamCreateWithFlags(&m->s_prod, cudaStreamNonBlocking) == cudaSuccess &&
+@@ -180,17 +403,14 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
+         if (ok) {
+             size_t i = 0;
+             m->d_act = pv[i++];
+-            m->d_act_bytes = d.act_bytes;
+-            m->active_launch_rows = d.launch_rows;
+             for (int b = 0; b < d.stage_bufs; ++b) {
+                 m->stage[b] = (uint8_t*) pv[i++];
+                 m->w_ptrs[b] = (const void**) pv[i++];
+             }
+             m->xq = pv[i++];
+-            const int peer_out_bufs = d.reduce_primary ? 1 : d.bufs;
+-            for (int b = 0; b < peer_out_bufs; ++b) m->out[b] = (float*) pv[i++];
++            for (int b = 0; b < d.bufs; ++b) m->out[b] = (float*) pv[i++];
+             m->gu = (float*) pv[i++];
+-            if (!d.fused_act) m->h = (float*) pv[i++];
++            m->h = (float*) pv[i++];
+             m->hq = pv[i++];
+             m->ident = (int32_t*) pv[i++];
+             m->tok_dev = (int32_t*) pv[i++];
+@@ -237,33 +457,43 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
+         err = "out of memory for the second card's prompt share";
+         return false;
+     }
+-    m->p2p_m2p = core::can_access_peer(main_device, peer_device);
+     Impl* w = m.get();
+     m->worker = std::thread([w] { w->work(); });
+     m_ = std::move(m);
+     return true;
+ }
+ 
++bool PeerShare::can_reduce(int n_tokens) const {
++    if (!m_ || n_tokens <= 0 || n_tokens > m_->d.max_tokens) return false;
++    const size_t need = (size_t) n_tokens * (size_t) m_->d.n_embd * 4;
++    if (m_->d_acc_bytes >= need) return true;
++    const core::OnDevice od(m_->peer);
++    size_t free_b = 0, total_b = 0;
++    return cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= need + kReduceHeadroom;
++}
++
++int PeerShare::stage_capacity() const { return m_ ? m_->d.stage_bufs * m_->d.launch_experts : 0; }
++
++void PeerShare::release_reduce() {
++    if (m_) m_->free_reduce();
++}
++
+ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
+     Impl& m = *m_;
+     m.prepared = 0;
+-    m.prepared_sb.clear();
++    m.prepared_at = m.group;
+     m.prepared_blobs.clear();
+-    const bool zc = m.use_zero_copy(L, (size_t) m.d.launch_experts);
+-    const std::vector<std::pair<size_t, size_t>> cut = cut_groups(experts, m.d.launch_experts, ram_per_buf(m.d), zc);
+-    const int n_sb = m.active_stage_bufs();
+-    for (size_t k = 0; k < cut.size() && m.prepared < n_sb; ++k, ++m.prepared) {
++    const std::vector<std::pair<size_t, size_t>> cut = cut_groups(experts, m.d.launch_experts);
++    for (size_t k = 0; k < cut.size() && m.prepared < m.d.stage_bufs; ++k, ++m.prepared) {
+         const auto [i0, i1] = cut[k];
+         std::vector<std::pair<const uint8_t*, bool>> blobs;
+         for (size_t i = i0; i < i1; ++i) {
+             blobs.emplace_back(experts[i].blob, experts[i].on_peer);
+             m.prepared_blobs.push_back(experts[i].blob);
+         }
+-        const int sb = m.next_sb;
+-        m.next_sb = (m.next_sb + 1) % n_sb;
+-        m.prepared_sb.push_back(sb);
++        const uint64_t gi = m.group++;
+         Impl* w = &m;
+-        m.post([w, L, blobs = std::move(blobs), sb] { w->stage_group(L, blobs, sb); });
++        m.post([w, L, blobs = std::move(blobs), gi] { w->stage_group(L, blobs, gi); });
+     }
+ }
+ 
+@@ -271,12 +501,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                     void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event) {
+     Impl& m = *m_;
+     const Dims& d = m.d;
+-    int prepared = m.prepared;
++    const int prepared = m.prepared;
+     m.prepared = 0;
+     if (reduce) reduce->active = false;
+     const size_t act_copy = (size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd));
+-    const int rpb = ram_per_buf(d);
+-    if ((!L.stage && (L.blob_bytes > L.stride || L.stride * (size_t) rpb > d.group_bytes)) ||
++    if ((!L.stage && (L.blob_bytes > L.stride || L.stride * (size_t) d.launch_experts > d.group_bytes)) ||
+         n_tokens > d.max_tokens || act_copy > d.act_bytes) {
+         err = "peer share: a layer does not fit the share's buffers";
+         return false;
+@@ -305,24 +534,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+     std::vector<Group> groups;
+     int64_t r = 0, nb = 0;
+     const int64_t max_b = max_launches(d) * (d.launch_experts + 1);
+-    const bool zc = m.use_zero_copy(L, (size_t) d.launch_experts);
+-    const auto gcuts = cut_groups(experts, d.launch_experts, rpb, zc);
+-    const size_t acc_bytes = n_tokens > 0 ? (size_t) n_tokens * (size_t) d.n_embd * 4 : 0;
+-    if (d.reduce_primary && m.stage_count > d.stage_bufs && n_tokens > 0 && !gcuts.empty() &&
+-        (target_launch_rows(d, n_tokens) > m.active_launch_rows || m.d_act_bytes < act_copy ||
+-         (all_pairs && m.d_acc_bytes < acc_bytes))) {
+-        m.free_extra_stage();
+-        prepared = 0;
+-    }
+-    int64_t launch_cap = d.launch_rows;
+-    if (d.reduce_primary && n_tokens > 0 && !gcuts.empty()) {
+-        if (!m.ensure_launch_bufs(m.fit_launch_rows(n_tokens, all_pairs))) {
+-            err = "peer share: out of memory for peer launch buffers";
+-            return false;
+-        }
+-        launch_cap = m.active_launch_rows;
+-    }
+-    for (const auto& [i0, i1] : gcuts) {
++    for (const auto& [i0, i1] : cut_groups(experts, d.launch_experts)) {
+         Group g;
+         g.i0 = i0;
+         g.i1 = i1;
+@@ -341,7 +553,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                 l.q0 = (int) (i - g.i0);
+                 bounds[nb++] = 0;
+             }
+-            const int take = (int) std::min<int64_t>(e.n - k0, launch_cap - l.rows);
++            const int take = (int) std::min<int64_t>(e.n - k0, d.launch_rows - l.rows);
+             if (r + take > d.max_rows) {
+                 err = "peer share: more rows than the chunk has";
+                 return false;
+@@ -378,7 +590,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                 ++i;
+                 k0 = 0;
+             }
+-            if (l.rows == launch_cap || i == g.i1) {   // the launch is full, or the group ends
++            if (l.rows == d.launch_rows || i == g.i1) {   // the launch is full, or the group ends
+                 if (l.rows > 0) g.launches.push_back(l);
+                 else nb = l.b0;
+                 l = Cut{};
+@@ -386,19 +598,12 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+         }
+         groups.push_back(std::move(g));
+     }
+-    if (r > 0 && !m.ensure_act_dev(act_copy)) {
+-        err = "peer share: out of memory for peer activations";
+-        return false;
+-    }
++    const size_t acc_bytes = n_tokens > 0 ? (size_t) n_tokens * (size_t) d.n_embd * 4 : 0;
+     const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes);
+-    const int nonreduce_bufs = (!use_reduce && r > 0) ? m.ensure_nonreduce_out() : d.bufs;
+-    if (use_reduce) {
+-        reduce->active = true;
+-        m.ensure_extra_stage(prepared);
+-    }
++    if (use_reduce) reduce->active = true;
+     const int64_t w_count = use_reduce ? reduce->w_count : 0;
+     float* const acc_dst = use_reduce ? reduce->acc_dst : nullptr;
+-    if (r > 0) {   // the layer's activations to the peer directly (P2P) or via mapped host memory
++    if (r > 0) {   // the layer's activations into mapped host memory, once the second card has read the last layer's
+         const core::OnDevice od(m.main);
+         cudaError_t me = cudaSuccess;
+         auto take = [&](cudaError_t e) { if (e != cudaSuccess && me == cudaSuccess) me = e; };
+@@ -410,23 +615,17 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+         take(cudaStreamWaitEvent(m.s_main, ready_ev, 0));
+         take(cudaStreamWaitEvent(m.s_rows, ready_ev, 0));
+         take(cudaStreamWaitEvent(m.s_main, m.ev_xin, 0));
+-        if (use_reduce) {
+-            if (m.p2p_m2p)
+-                take(cudaMemcpyPeerAsync(m.w_dev, m.peer, reduce->w_main, m.main, (size_t) w_count * 4, m.s_main));
+-            else
+-                take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));
+-        }
++        if (use_reduce)
++            take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));
+         // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
+         const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
+         const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
+-        uint8_t* const act_dst = (uint8_t*) (m.p2p_m2p ? m.d_act : m.hxq);
+-        const cudaMemcpyKind act_kind = m.p2p_m2p ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+         for (int64_t r0 = 0; r0 < n_tokens; r0 += kQuantRows) {
+             const int64_t nr = std::min<int64_t>(kQuantRows, n_tokens - r0);
+             mmq::quantize(x + (size_t) r0 * (size_t) d.n_embd, nullptr, m.dxq, L.gu_type, d.n_embd, d.n_embd, nr, m.s_main);
+             take(cudaGetLastError());
+-            take(cudaMemcpy2DAsync(act_dst + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
+-                                   (size_t) nr * bb, kb, act_kind, m.s_main));
++            take(cudaMemcpy2DAsync((uint8_t*) m.hxq + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
++                                   (size_t) nr * bb, kb, cudaMemcpyDeviceToHost, m.s_main));
+         }
+         take(cudaEventRecord(m.ev_xq, m.s_main));
+         const cudaError_t q = cudaStreamQuery(m.s_main);
+@@ -436,22 +635,17 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+             return false;
+         }
+     }
+-    // the staging buffer index for each group: the prepared ones, then new ones
+-    std::vector<int> sbs(groups.size());
++    // the group numbers: the prepared ones, then new ones
++    std::vector<uint64_t> nums;
+     std::vector<std::vector<std::pair<const uint8_t*, bool>>> blobs(groups.size());
+-    const int n_sb = m.active_stage_bufs();
+     for (size_t gi = 0; gi < groups.size(); ++gi) {
+-        if ((int) gi < prepared) {
+-            sbs[gi] = m.prepared_sb[gi];
+-        } else {
+-            sbs[gi] = m.next_sb;
+-            m.next_sb = (m.next_sb + 1) % n_sb;
++        nums.push_back((int) gi < prepared ? m.prepared_at + gi : m.group++);
++        if ((int) gi >= prepared)
+             for (size_t i = groups[gi].i0; i < groups[gi].i1; ++i) blobs[gi].emplace_back(experts[i].blob, experts[i].on_peer);
+-        }
+     }
+     Impl* w = &m;
+-    m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, nonreduce_bufs, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
+-            groups = std::move(groups), sbs = std::move(sbs), blobs = std::move(blobs)] {
++    m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
++            groups = std::move(groups), nums = std::move(nums), blobs = std::move(blobs)] {
+         Impl& m = *w;
+         const Dims& d = m.d;
+         const cudaStream_t mr = m.s_rows, ps = m.s_prod, so = m.s_out;
+@@ -466,21 +660,19 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                 m.note_err(cudaStreamWaitEvent(ps, m.ev_out[0], 0));
+             }
+             m.note_err(cudaStreamWaitEvent(ps, m.ev_xq, 0));
+-            if (!m.p2p_m2p) {
+-                if (use_reduce) m.note_err(cudaMemcpyAsync(m.w_dev, m.hw, (size_t) w_count * 4, cudaMemcpyHostToDevice, ps));
+-                if (act_copy > 0) m.note_err(cudaMemcpyAsync(m.d_act, m.hxq, act_copy, cudaMemcpyHostToDevice, ps));
+-                m.note_err(cudaEventRecord(m.ev_xin, ps));
+-            }
++            if (use_reduce) m.note_err(cudaMemcpyAsync(m.w_dev, m.hw, (size_t) w_count * 4, cudaMemcpyHostToDevice, ps));
++            if (act_copy > 0) m.note_err(cudaMemcpyAsync(m.d_act, m.hxq, act_copy, cudaMemcpyHostToDevice, ps));
++            m.note_err(cudaEventRecord(m.ev_xin, ps));
+             m.flush_stream(ps);
+         }
+         for (size_t gi = 0; gi < groups.size(); ++gi) {
+             const Group& g = groups[gi];
+-            const int sb = sbs[gi];
+-            if ((int) gi >= prepared) m.stage_group(L, blobs[gi], sb);
++            if ((int) gi >= prepared) m.stage_group(L, blobs[gi], nums[gi]);
++            const int sb = (int) (nums[gi] % (uint64_t) d.stage_bufs);
+             const core::OnDevice od(m.peer);
+             if (!g.launches.empty()) m.note_err(cudaStreamWaitEvent(ps, m.ev_staged[sb], 0));
+             for (const Cut& l : g.launches) {
+-                const int b = use_reduce ? 0 : (int) (m.launch++ % (uint64_t) nonreduce_bufs);
++                const int b = use_reduce ? 0 : (int) (m.launch++ % (uint64_t) d.bufs);
+                 Launch lv;
+                 lv.stage = m.stage[sb];
+                 lv.q0 = l.q0;
+@@ -508,17 +700,16 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                 } else {
+                     m.note_err(cudaEventRecord(m.ev_done[b], ps));
+                     m.flush_stream(ps);
++                    // the rows out, once the main card has copied the last ones from there
+                     const size_t bytes = (size_t) l.rows * (size_t) d.n_embd * 4;
+                     m.note_err(cudaStreamWaitEvent(so, m.ev_done[b], 0));
+-                    // the rows out, once the main card has copied the last ones from there
+                     m.note_err(cudaStreamWaitEvent(so, m.ev_rows[b], 0));
+                     m.note_err(cudaMemcpyAsync(m.hrows[b], m.out[b], bytes, cudaMemcpyDeviceToHost, so));
+                     m.note_err(cudaEventRecord(m.ev_out[b], so));
+                     m.flush_stream(so);
+                     const core::OnDevice om(m.main);
+                     m.note_err(cudaStreamWaitEvent(mr, m.ev_out[b], 0));
+-                    kernels::copy_from_mapped(dst + (size_t) l.r0 * (size_t) d.n_embd, m.hrows[b],
+-                                              (int64_t) (bytes / 4), mr);
++                    kernels::copy_from_mapped(dst + (size_t) l.r0 * (size_t) d.n_embd, m.hrows[b], (int64_t) (bytes / 4), mr);
+                     m.note_err(cudaGetLastError());
+                     m.note_err(cudaEventRecord(m.ev_rows[b], mr));
+                     m.flush_stream(mr);
+@@ -533,22 +724,14 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                 m.flush_stream(ps);
+             }
+         }
+-        if (m.p2p_m2p && r > 0) {
+-            const core::OnDevice op(m.peer);
+-            m.note_err(cudaEventRecord(m.ev_xin, ps));
+-            m.flush_stream(ps);
+-        }
+         if (use_reduce) {
+             const core::OnDevice op(m.peer);
+             m.note_err(cudaEventRecord(m.ev_done[0], ps));
+             m.flush_stream(ps);
+             m.note_err(cudaStreamWaitEvent(so, m.ev_done[0], 0));
+-            // Keep D2H -> copy_from_mapped chunks small (~1024 rows) so return pipelining starts early even when
+-            // launch_rows is wide.
+-            const int64_t ret_rows = std::min<int64_t>(d.launch_rows, 1024);
+-            for (int64_t t0 = 0; t0 < n_tokens; t0 += ret_rows) {
++            for (int64_t t0 = 0; t0 < n_tokens; t0 += d.launch_rows) {
+                 const int b = (int) (m.launch++ % (uint64_t) d.bufs);
+-                const int64_t nt = std::min<int64_t>(ret_rows, n_tokens - t0);
++                const int64_t nt = std::min<int64_t>(d.launch_rows, n_tokens - t0);
+                 const size_t bytes = (size_t) nt * (size_t) d.n_embd * 4;
+                 m.note_err(cudaStreamWaitEvent(so, m.ev_rows[b], 0));
+                 m.note_err(cudaMemcpyAsync(m.hrows[b], m.d_acc + (size_t) t0 * (size_t) d.n_embd, bytes,
+@@ -557,8 +740,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
+                 m.flush_stream(so);
+                 const core::OnDevice om(m.main);
+                 m.note_err(cudaStreamWaitEvent(mr, m.ev_out[b], 0));
+-                kernels::copy_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, m.hrows[b],
+-                                          (int64_t) (bytes / 4), mr);
++                kernels::copy_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, m.hrows[b], (int64_t) (bytes / 4), mr);
+                 m.note_err(cudaGetLastError());
+                 m.note_err(cudaEventRecord(m.ev_rows[b], mr));
+                 m.flush_stream(mr);
+@@ -595,7 +777,4 @@ bool PeerShare::join(void* stream, std::string& err) {
+     return true;
+ }
+ 
+-void* PeerShare::done_event() const { return m_ ? (void*) m_->ev_end : nullptr; }
+-bool PeerShare::p2p_active() const { return m_ && m_->p2p_m2p; }
+-
+ }  // namespace basalt::prefill
+diff --git a/src/prefill/peer_share_bufs.cpp b/src/prefill/peer_share_bufs.cpp
+deleted file mode 100644
+index 7a22b7310..000000000
+--- a/src/prefill/peer_share_bufs.cpp
++++ /dev/null
+@@ -1,405 +0,0 @@
+-// src/prefill/peer_share_bufs.cpp - PeerShare buffer sizing, on-demand dynamic buffers, and teardown.
+-#include "peer_share_internal.hpp"
+-
+-namespace basalt::prefill {
+-using namespace peer_share_detail;
+-
+-bool PeerShare::Impl::ensure_act() {
+-    if (h) return true;
+-    const core::OnDevice od(peer);
+-    void* p = nullptr;
+-    const cudaError_t e = cudaMalloc(&p, (size_t) active_launch_rows * (size_t) d.n_ff * 4);
+-    if (e != cudaSuccess) {
+-        note_err(e);
+-        return false;
+-    }
+-    h = (float*) p;
+-    h_lazy = true;
+-    return true;
+-}
+-
+-int PeerShare::Impl::ensure_nonreduce_out() {
+-    const core::OnDevice od(peer);
+-    const size_t bytes = (size_t) active_launch_rows * (size_t) d.n_embd * 4;
+-    const size_t need = malloc_bytes_or_zero(bytes);
+-    const size_t keep = extra_stage_keep_bytes(d);
+-    int avail = 1;
+-    for (int b = 1; b < d.bufs; ++b) {
+-        if (out[b]) {
+-            ++avail;
+-            continue;
+-        }
+-        size_t free_b = 0, total_b = 0;
+-        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + keep))
+-            break;
+-        void* p = nullptr;
+-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            break;
+-        }
+-        size_t after_b = 0;
+-        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&after_b, &total_b) != cudaSuccess || after_b < keep)) {
+-            cudaFree(p);
+-            (void) cudaGetLastError();
+-            break;
+-        }
+-        out[b] = (float*) p;
+-        out_lazy[b] = true;
+-        ++avail;
+-    }
+-    return avail;
+-}
+-
+-void PeerShare::Impl::free_lazy_out() {
+-    for (int b = 1; b < kMaxBufs; ++b) {
+-        if (out_lazy[b] && out[b]) {
+-            cudaFree(out[b]);
+-            out[b] = nullptr;
+-            out_lazy[b] = false;
+-        }
+-    }
+-}
+-
+-void PeerShare::Impl::free_extra_stage() {
+-    if (stage_count <= d.stage_bufs) return;
+-    drain();
+-    const core::OnDevice od(peer);
+-    if (s_stage) cudaStreamSynchronize(s_stage);
+-    if (s_prod) cudaStreamSynchronize(s_prod);
+-    if (s_out) cudaStreamSynchronize(s_out);
+-    for (int k = d.stage_bufs; k < stage_count; ++k) {
+-        if (stage[k]) cudaFree(stage[k]), stage[k] = nullptr;
+-        if (w_ptrs[k]) cudaFree(w_ptrs[k]), w_ptrs[k] = nullptr;
+-        if (ev_staged[k]) cudaEventDestroy(ev_staged[k]), ev_staged[k] = nullptr;
+-        if (ev_free[k]) cudaEventDestroy(ev_free[k]), ev_free[k] = nullptr;
+-    }
+-    stage_count = d.stage_bufs;
+-    next_sb = 0;
+-}
+-
+-int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
+-    const int64_t want = target_launch_rows(d, n_tokens);
+-    if (!d.reduce_primary || !want_reduce || n_tokens <= 0) return want;
+-    const size_t acc_need = malloc_bytes_or_zero((size_t) n_tokens * (size_t) d.n_embd * 4);
+-    const size_t act_need =
+-        malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)));
+-    const core::OnDevice od(peer);
+-    size_t free_b = 0, total_b = 0;
+-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return want;
+-    const size_t cur_lb = launch_scratch_bytes(d, active_launch_rows);
+-    const size_t pool =
+-        free_b + malloc_bytes_or_zero(d_acc_bytes) + malloc_bytes_or_zero(d_act_bytes) + cur_lb + extra_stage_bytes();
+-    auto pick = [&](size_t keep) -> int64_t {
+-        const size_t base_need = acc_need + act_need + keep;
+-        auto fits = [&](int64_t rows) { return pool >= base_need + launch_scratch_bytes(d, rows); };
+-        if (fits(want)) return want;
+-        const int64_t steps[] = {std::min<int64_t>(want, 2048), std::min<int64_t>(want, 1024)};
+-        for (int64_t r : steps)
+-            if (r < want && fits(r)) return r;
+-        return 0;
+-    };
+-    if (d.peer_reserve_bytes > 0) {
+-        if (const int64_t r = pick(reduce_keep_bytes(d)); r > 0) return r;
+-    }
+-    if (const int64_t r = pick(kReduceHeadroom); r > 0) return r;
+-    return want;
+-}
+-
+-bool PeerShare::Impl::ensure_launch_bufs(int64_t want_rows) {
+-    if (!d.reduce_primary || want_rows == active_launch_rows) return true;
+-    if (want_rows > active_launch_rows) free_extra_stage();
+-    drain();
+-    const core::OnDevice od(peer);
+-    if (s_prod) cudaStreamSynchronize(s_prod);
+-    if (s_out) cudaStreamSynchronize(s_out);
+-    free_lazy_out();
+-    if (h_lazy && h) {
+-        cudaFree(h);
+-        h = nullptr;
+-        h_lazy = false;
+-    }
+-    if (xq) cudaFree(xq), xq = nullptr;
+-    if (out[0]) cudaFree(out[0]), out[0] = nullptr;
+-    if (gu) cudaFree(gu), gu = nullptr;
+-    if (hq) cudaFree(hq), hq = nullptr;
+-    active_launch_rows = 0;
+-    void *pxq = nullptr, *pout = nullptr, *pgu = nullptr, *phq = nullptr;
+-    const bool ok = cudaMalloc(&pxq, mmq::q8_bytes(want_rows, d.n_embd)) == cudaSuccess &&
+-                    cudaMalloc(&pout, (size_t) want_rows * (size_t) d.n_embd * 4) == cudaSuccess &&
+-                    cudaMalloc(&pgu, (size_t) want_rows * (size_t) d.n_ff * 2 * 4) == cudaSuccess &&
+-                    cudaMalloc(&phq, mmq::q8_bytes(want_rows, d.n_ff)) == cudaSuccess;
+-    if (!ok) {
+-        if (phq) cudaFree(phq);
+-        if (pgu) cudaFree(pgu);
+-        if (pout) cudaFree(pout);
+-        if (pxq) cudaFree(pxq);
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    xq = pxq;
+-    out[0] = (float*) pout;
+-    gu = (float*) pgu;
+-    hq = phq;
+-    active_launch_rows = want_rows;
+-    return true;
+-}
+-
+-bool PeerShare::Impl::ensure_act_dev(size_t need) {
+-    if (!d.reduce_primary || need == 0) return true;
+-    if (d_act && d_act_bytes >= need && d_act_bytes < need + (32ull << 20)) return true;
+-    if (d_act_bytes < need) free_extra_stage();
+-    drain();
+-    if (main >= 0 && s_main) {
+-        const core::OnDevice om(main);
+-        cudaStreamSynchronize(s_main);
+-    }
+-    const core::OnDevice od(peer);
+-    if (s_prod) cudaStreamSynchronize(s_prod);
+-    if (d_act) {
+-        cudaFree(d_act);
+-        d_act = nullptr;
+-        d_act_bytes = 0;
+-    }
+-    void* p = nullptr;
+-    if (cudaMalloc(&p, need) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    d_act = p;
+-    d_act_bytes = need;
+-    return true;
+-}
+-
+-bool PeerShare::Impl::ensure_reduce(size_t need) {
+-    if (need == 0) return false;
+-    if (d_acc && d_acc_bytes >= need && (!d.reduce_primary || d_acc_bytes < need + (64ull << 20))) return true;
+-    if (d.reduce_primary && d_acc_bytes < need) free_extra_stage();
+-    drain();
+-    const core::OnDevice od(peer);
+-    if (s_prod) cudaStreamSynchronize(s_prod);
+-    if (s_out) cudaStreamSynchronize(s_out);
+-    free_lazy_out();
+-    if (d_acc) {
+-        cudaFree(d_acc);
+-        d_acc = nullptr;
+-        d_acc_bytes = 0;
+-    }
+-    size_t free_b = 0, total_b = 0;
+-    const size_t need_gran = malloc_bytes_or_zero(need);
+-    const size_t keep = reduce_keep_bytes(d);
+-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_gran + keep) return false;
+-    void* p = nullptr;
+-    if (cudaMalloc(&p, need) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    size_t after_b = 0;
+-    if (cudaMemGetInfo(&after_b, &total_b) != cudaSuccess || after_b < keep) {
+-        cudaFree(p);
+-        (void) cudaGetLastError();
+-        return false;
+-    }
+-    d_acc = (float*) p;
+-    d_acc_bytes = need;
+-    return true;
+-}
+-
+-void PeerShare::Impl::ensure_extra_stage(int prepared_n) {
+-    if (!d.reduce_primary || d.group_bytes == 0) return;
+-    const int rpb = ram_per_buf(d);
+-    const int want_max = std::min(kMaxStageBufs, std::max(d.stage_bufs, (kMaxDynamicStageExperts + rpb - 1) / rpb));
+-    if (stage_count >= want_max) return;
+-    const size_t wp_bytes = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+-    const size_t one_need =
+-        (size_t) core::cuda_malloc_bytes(d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_bytes);
+-    const size_t extra_keep = extra_stage_keep_bytes(d);
+-    const core::OnDevice od(peer);
+-    size_t free_b = 0, total_b = 0;
+-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < one_need + extra_keep) return;
+-    drain();
+-    const int old_sb = stage_count;
+-    while (stage_count < want_max && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+-           free_b >= one_need + extra_keep) {
+-        void *sp = nullptr, *wp = nullptr;
+-        cudaEvent_t es = nullptr, ef = nullptr;
+-        const bool ok = cudaMalloc(&sp, d.group_bytes) == cudaSuccess && cudaMalloc(&wp, wp_bytes) == cudaSuccess &&
+-                        cudaEventCreateWithFlags(&es, cudaEventDisableTiming) == cudaSuccess &&
+-                        cudaEventCreateWithFlags(&ef, cudaEventDisableTiming) == cudaSuccess;
+-        size_t after_b = 0;
+-        if (!ok || cudaMemGetInfo(&after_b, &total_b) != cudaSuccess || after_b < extra_keep) {
+-            if (es) cudaEventDestroy(es);
+-            if (ef) cudaEventDestroy(ef);
+-            if (wp) cudaFree(wp);
+-            if (sp) cudaFree(sp);
+-            (void) cudaGetLastError();
+-            break;
+-        }
+-        stage[stage_count] = (uint8_t*) sp;
+-        w_ptrs[stage_count] = (const void**) wp;
+-        ev_staged[stage_count] = es;
+-        ev_free[stage_count] = ef;
+-        ++stage_count;
+-    }
+-    if (stage_count > old_sb && prepared_n > 0) next_sb = old_sb;
+-}
+-
+-void PeerShare::Impl::free_reduce() {
+-    free_extra_stage();
+-    if (d_acc) {
+-        drain();
+-        const core::OnDevice od(peer);
+-        if (s_prod) cudaStreamSynchronize(s_prod);
+-        if (s_out) cudaStreamSynchronize(s_out);
+-        cudaFree(d_acc);
+-        d_acc = nullptr;
+-        d_acc_bytes = 0;
+-    }
+-    if (d.reduce_primary && d_act) {
+-        drain();
+-        if (main >= 0 && s_main) {
+-            const core::OnDevice om(main);
+-            cudaStreamSynchronize(s_main);
+-        }
+-        const core::OnDevice od(peer);
+-        if (s_prod) cudaStreamSynchronize(s_prod);
+-        cudaFree(d_act);
+-        d_act = nullptr;
+-        d_act_bytes = 0;
+-    }
+-}
+-
+-PeerShare::Impl::~Impl() {
+-    if (worker.joinable()) {
+-        {
+-            std::lock_guard<std::mutex> lk(mu);
+-            quit = true;
+-        }
+-        cv.notify_all();
+-        worker.join();
+-    }
+-    if (main >= 0) {
+-        const core::OnDevice od(main);
+-        for (cudaStream_t s : {s_main, s_rows})
+-            if (s) (void) cudaStreamQuery(s);
+-    }
+-    if (peer >= 0) {
+-        const core::OnDevice od(peer);
+-        for (cudaStream_t s : {s_stage, s_prod, s_out})
+-            if (s) (void) cudaStreamQuery(s);
+-        for (cudaStream_t s : {s_stage, s_prod, s_out})
+-            if (s) cudaStreamSynchronize(s);
+-    }
+-    if (main >= 0) {
+-        const core::OnDevice od(main);
+-        for (cudaStream_t s : {s_main, s_rows})
+-            if (s) cudaStreamSynchronize(s);
+-    }
+-    if (peer >= 0) {
+-        const core::OnDevice od(peer);
+-        for (cudaStream_t s : {s_stage, s_prod, s_out})
+-            if (s) cudaStreamDestroy(s);
+-        if (ev_xin) cudaEventDestroy(ev_xin);
+-        if (ev_acc_out) cudaEventDestroy(ev_acc_out);
+-        for (int k = d.stage_bufs; k < stage_count; ++k) {
+-            if (stage[k]) cudaFree(stage[k]);
+-            if (w_ptrs[k]) cudaFree(w_ptrs[k]);
+-        }
+-        for (int k = 0; k < kMaxStageBufs; ++k) {
+-            if (ev_staged[k]) cudaEventDestroy(ev_staged[k]);
+-            if (ev_free[k]) cudaEventDestroy(ev_free[k]);
+-        }
+-        for (int b = 0; b < kMaxBufs; ++b)
+-            for (cudaEvent_t e : {ev_done[b], ev_out[b]})
+-                if (e) cudaEventDestroy(e);
+-        ctx.reset();
+-        if (d_acc) cudaFree(d_acc);
+-        if (d.reduce_primary) {
+-            if (d_act) cudaFree(d_act);
+-            if (xq) cudaFree(xq);
+-            if (out[0]) cudaFree(out[0]);
+-            if (gu) cudaFree(gu);
+-            if (hq) cudaFree(hq);
+-        }
+-        if (h_lazy && h) cudaFree(h);
+-        free_lazy_out();
+-        for (void* p : dev_peer) cudaFree(p);
+-    }
+-    if (main >= 0) {
+-        const core::OnDevice od(main);
+-        for (cudaStream_t s : {s_main, s_rows})
+-            if (s) cudaStreamDestroy(s);
+-        for (cudaEvent_t e : {ev_x, ev_xq, ev_end})
+-            if (e) cudaEventDestroy(e);
+-        for (cudaEvent_t e : ev_rows)
+-            if (e) cudaEventDestroy(e);
+-        if (dxq) cudaFree(dxq);
+-    }
+-    for (void* p : host) cudaFreeHost(p);
+-}
+-
+-uint64_t PeerShare::peer_bytes(const Dims& d) {
+-    uint64_t sum = 0;
+-    layout(d, [&](size_t b) { sum += core::cuda_malloc_bytes(b); }, [](size_t) {});
+-    return sum;
+-}
+-
+-uint64_t PeerShare::main_bytes(const Dims& d) {
+-    return core::cuda_malloc_bytes(mmq::q8_bytes(kQuantRows, d.n_embd));
+-}
+-
+-uint64_t PeerShare::host_bytes(const Dims& d) {
+-    uint64_t sum = 0;
+-    layout(d, [](size_t) {}, [&](size_t b) { sum += b; });
+-    return sum;
+-}
+-
+-bool PeerShare::can_reduce(int n_tokens) const {
+-    if (!m_ || n_tokens <= 0 || n_tokens > m_->d.max_tokens) return false;
+-    const size_t need = (size_t) n_tokens * (size_t) m_->d.n_embd * 4;
+-    if (m_->d_acc_bytes >= need) return true;
+-    const core::OnDevice od(m_->peer);
+-    size_t free_b = 0, total_b = 0;
+-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+-    size_t pool = free_b + malloc_bytes_or_zero(m_->d_acc_bytes) + m_->extra_stage_bytes();
+-    if (m_->d.reduce_primary) {
+-        const size_t act_need =
+-            malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, m_->d.n_embd) - mmq::q8_bytes(0, m_->d.n_embd)));
+-        const size_t cur_lb = launch_scratch_bytes(m_->d, m_->active_launch_rows);
+-        const int64_t min_rows = std::min<int64_t>(target_launch_rows(m_->d, n_tokens), 1024);
+-        const size_t want_lb = launch_scratch_bytes(m_->d, min_rows);
+-        const size_t add = malloc_bytes_or_zero(m_->d_act_bytes) + cur_lb;
+-        const size_t sub = act_need + want_lb;
+-        pool = pool + add > sub ? pool + add - sub : 0;
+-    }
+-    return pool >= malloc_bytes_or_zero(need) + reduce_keep_bytes(m_->d);
+-}
+-
+-int PeerShare::stage_capacity(int n_tokens) const {
+-    if (!m_) return 0;
+-    const int rpb = ram_per_buf(m_->d);
+-    if (n_tokens <= 0 || !m_->d.reduce_primary || m_->d.group_bytes == 0) return m_->active_stage_bufs() * rpb;
+-    const int want_max = std::min(kMaxStageBufs, std::max(m_->d.stage_bufs, (kMaxDynamicStageExperts + rpb - 1) / rpb));
+-    const core::OnDevice od(m_->peer);
+-    size_t free_b = 0, total_b = 0;
+-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return m_->d.stage_bufs * rpb;
+-    const size_t pool =
+-        free_b + malloc_bytes_or_zero(m_->d_acc_bytes) + malloc_bytes_or_zero(m_->d_act_bytes) + m_->extra_stage_bytes();
+-    const size_t acc_need = malloc_bytes_or_zero((size_t) n_tokens * (size_t) m_->d.n_embd * 4);
+-    const size_t act_need =
+-        malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, m_->d.n_embd) - mmq::q8_bytes(0, m_->d.n_embd)));
+-    const size_t cur_lb = launch_scratch_bytes(m_->d, m_->active_launch_rows);
+-    const size_t want_lb = launch_scratch_bytes(m_->d, target_launch_rows(m_->d, n_tokens));
+-    const size_t eff_pool = pool + cur_lb > want_lb ? pool + cur_lb - want_lb : 0;
+-    const size_t keep = acc_need + act_need + extra_stage_keep_bytes(m_->d);
+-    const size_t wp_bytes = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+-    const size_t one_need =
+-        (size_t) core::cuda_malloc_bytes(m_->d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_bytes);
+-    const int extra = eff_pool > keep ? (int) std::min<size_t>((eff_pool - keep) / one_need, (size_t) (want_max - m_->d.stage_bufs)) : 0;
+-    return (m_->d.stage_bufs + extra) * rpb;
+-}
+-
+-void PeerShare::release_reduce() {
+-    if (m_) m_->free_reduce();
+-}
+-
+-}  // namespace basalt::prefill
+diff --git a/src/prefill/peer_share_internal.hpp b/src/prefill/peer_share_internal.hpp
+deleted file mode 100644
+index 94bd274c4..000000000
+--- a/src/prefill/peer_share_internal.hpp
++++ /dev/null
+@@ -1,227 +0,0 @@
+-// src/prefill/peer_share_internal.hpp - private implementation details shared by peer_share.cpp and peer_share_bufs.cpp.
+-#pragma once
+-
+-#include "basalt/prefill/peer_share.hpp"
+-
+-#include "basalt/core/alloc_granule.hpp"
+-#include "basalt/core/on_device.hpp"
+-#include "basalt/prefill/moe_mmq.hpp"
+-
+-#include <cuda_runtime.h>
+-
+-#include <algorithm>
+-#include <condition_variable>
+-#include <deque>
+-#include <functional>
+-#include <memory>
+-#include <mutex>
+-#include <thread>
+-#include <vector>
+-
+-namespace basalt::prefill {
+-namespace peer_share_detail {
+-
+-// The main card quantizes a layer's activations this many rows at a time into its own memory and its copy engine moves
+-// them to the peer or host: a kernel writing to mapped host memory would hold the main card's SMs for the whole transfer.
+-constexpr int64_t kQuantRows = 2048;
+-// Free device memory left untouched on the second card above peer_reserve_bytes when allocating d_acc.
+-constexpr uint64_t kReduceHeadroom = 32ull << 20;
+-// Free device memory left untouched on the second card above peer_reserve_bytes when expanding optional staging
+-// (covers lazy MMQ stream-k fixup pool allocations and CUDA allocator slab rounding).
+-constexpr uint64_t kExtraStageHeadroom = 48ull << 20;
+-// Cap on total RAM experts pre-staged across dynamic staging buffers (enough to hide pre-route attention).
+-constexpr int kMaxDynamicStageExperts = 36;
+-
+-inline size_t reduce_keep_bytes(const PeerShare::Dims& d) {
+-    return d.peer_reserve_bytes + (size_t) kReduceHeadroom;
+-}
+-
+-inline size_t extra_stage_keep_bytes(const PeerShare::Dims& d) {
+-    return d.peer_reserve_bytes + (size_t) kExtraStageHeadroom;
+-}
+-
+-inline size_t malloc_bytes_or_zero(size_t b) {
+-    return b > 0 ? (size_t) core::cuda_malloc_bytes(b) : 0;
+-}
+-
+-inline int64_t max_launches(const PeerShare::Dims& d) {
+-    // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
+-    const int64_t min_r = d.reduce_primary ? std::min<int64_t>(d.launch_rows, 1024) : d.launch_rows;
+-    return (d.max_rows + min_r - 1) / min_r + d.n_expert + 1;
+-}
+-
+-inline size_t launch_scratch_bytes(const PeerShare::Dims& d, int64_t rows) {
+-    if (rows <= 0) return 0;
+-    return (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_embd)) +
+-           (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_embd * 4) +
+-           (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * 2 * 4) +
+-           (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_ff));
+-}
+-
+-inline int64_t target_launch_rows(const PeerShare::Dims& d, int n_tokens) {
+-    if (!d.reduce_primary || n_tokens <= 0) return d.launch_rows;
+-    const int64_t avg_tok_k = std::max<int64_t>(1, d.max_rows / std::max(d.max_tokens, 1));
+-    const int64_t est_grp_rows = (int64_t) n_tokens * avg_tok_k * d.launch_experts / std::max(d.n_expert, 1);
+-    if (est_grp_rows <= 1024) return std::min<int64_t>(d.launch_rows, 1024);
+-    if (est_grp_rows <= 2048) return std::min<int64_t>(d.launch_rows, 2048);
+-    return d.launch_rows;
+-}
+-
+-inline int ram_per_buf(const PeerShare::Dims& d) {
+-    return (d.stage_experts > 0 && d.stage_experts < d.launch_experts) ? d.stage_experts : d.launch_experts;
+-}
+-
+-// The buffers in one place, so that the sizes `open` takes and the ones the plans count are the same.
+-template <class Peer, class Host>
+-inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
+-    const int64_t R = d.launch_rows, G = max_launches(d);
+-    host(d.act_bytes);                                               // hxq
+-    host((size_t) d.max_rows * 4);                                   // hw
+-    peer(d.act_bytes);                                               // d_act
+-    for (int b = 0; b < d.stage_bufs; ++b) {
+-        peer(d.group_bytes);                                         // stage
+-        peer((size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*));   // w_ptrs
+-    }
+-    peer(mmq::q8_bytes(R, d.n_embd));                                // xq
+-    const int peer_out_bufs = d.reduce_primary ? 1 : d.bufs;
+-    for (int b = 0; b < d.bufs; ++b) {
+-        if (b < peer_out_bufs) peer((size_t) R * (size_t) d.n_embd * 4);   // out
+-        host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
+-    }
+-    peer((size_t) R * (size_t) d.n_ff * 2 * 4);                      // gu
+-    if (!d.fused_act) peer((size_t) R * (size_t) d.n_ff * 4);        // h
+-    peer(mmq::q8_bytes(R, d.n_ff));                                  // hq
+-    peer((size_t) R * 4);                                            // ident
+-    peer((size_t) d.max_rows * 4);                                   // tok
+-    peer((size_t) d.max_rows * 4);                                   // pair
+-    peer((size_t) d.max_rows * 4);                                   // w_dev
+-    peer((size_t) G * (size_t) (d.launch_experts + 1) * 4);          // bounds
+-    for (int s = 0; s < 2; ++s) {
+-        host((size_t) d.max_rows * 4);                               // tok
+-        host((size_t) d.max_rows * 4);                               // pair
+-        host((size_t) G * (size_t) (d.launch_experts + 1) * 4);      // bounds
+-    }
+-}
+-
+-}  // namespace peer_share_detail
+-
+-struct PeerShare::Impl {
+-    int main = -1, peer = -1;
+-    bool p2p_m2p = false;
+-    Dims d;
+-    std::vector<void*> dev_peer, host;
+-    // main card
+-    cudaStream_t s_main = nullptr, s_rows = nullptr;
+-    cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_end = nullptr, ev_rows[kMaxBufs] = {};
+-    // second card
+-    cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
+-    cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
+-    cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
+-    cudaEvent_t ev_staged[kMaxStageBufs] = {}, ev_free[kMaxStageBufs] = {};
+-    uint8_t* stage[kMaxStageBufs] = {};
+-    const void** w_ptrs[kMaxStageBufs] = {};
+-    int stage_count = 0;
+-    void* d_act = nullptr;
+-    size_t d_act_bytes = 0;
+-    int64_t active_launch_rows = 0;
+-    void* xq = nullptr;
+-    void* hq = nullptr;
+-    float *gu = nullptr, *h = nullptr, *out[kMaxBufs] = {};
+-    bool h_lazy = false;
+-    bool out_lazy[kMaxBufs] = {};
+-    float* w_dev = nullptr;
+-    float* d_acc = nullptr;                 // on-demand peer-side [n_tokens, n_embd] accumulator (freed by release_reduce)
+-    size_t d_acc_bytes = 0;
+-    int32_t *ident = nullptr, *tok_dev = nullptr, *pair_dev = nullptr, *bounds_dev = nullptr;
+-    std::unique_ptr<mmq::Context> ctx;
+-    // pinned, portable; the activations and rows mapped too
+-    void* hxq = nullptr;
+-    float* hw = nullptr;
+-    void* dxq = nullptr;                    // main card: kQuantRows rows of q8_1 on their way to peer or hxq
+-    float* hrows[kMaxBufs] = {};
+-    int32_t *tok_h[2] = {}, *pair_h[2] = {}, *bounds_h[2] = {};
+-    int set = 0;
+-    uint64_t launch = 0;
+-    int next_sb = 0;
+-    cudaError_t err = cudaSuccess;          // the worker's last error, read after `drain`
+-    // groups of the next run staged by `prepare`: how many, their staging buffer indices, their blobs
+-    int prepared = 0;
+-    std::vector<int> prepared_sb;
+-    std::vector<const uint8_t*> prepared_blobs;
+-    std::vector<uint32_t> tok_stamp;
+-    uint32_t tok_gen = 0;
+-
+-    // The second card's calls are issued by a thread of its own: when its queues are full a call waits, and the main card's
+-    // thread must not.
+-    std::thread worker;
+-    std::mutex mu;
+-    std::condition_variable cv;
+-    std::deque<std::function<void()>> jobs;
+-    bool busy = false, quit = false;
+-
+-    void post(std::function<void()> f) {
+-        {
+-            std::lock_guard<std::mutex> lk(mu);
+-            jobs.push_back(std::move(f));
+-        }
+-        cv.notify_all();
+-    }
+-    void drain() {
+-        std::unique_lock<std::mutex> lk(mu);
+-        cv.wait(lk, [&] { return jobs.empty() && !busy; });
+-    }
+-    void work() {
+-        cudaSetDevice(peer);
+-        for (;;) {
+-            std::function<void()> f;
+-            {
+-                std::unique_lock<std::mutex> lk(mu);
+-                cv.wait(lk, [&] { return quit || !jobs.empty(); });
+-                if (jobs.empty()) return;
+-                f = std::move(jobs.front());
+-                jobs.pop_front();
+-                busy = true;
+-            }
+-            f();
+-            {
+-                std::lock_guard<std::mutex> lk(mu);
+-                busy = false;
+-            }
+-            cv.notify_all();
+-        }
+-    }
+-    void note_err(cudaError_t e) {
+-        if (e != cudaSuccess && err == cudaSuccess) err = e;
+-    }
+-    void flush_stream(cudaStream_t s) {
+-        const cudaError_t q = cudaStreamQuery(s);
+-        if (q != cudaSuccess && q != cudaErrorNotReady) note_err(q);
+-    }
+-    bool use_zero_copy(const Layer& L, size_t count) const {
+-        return L.zero_copy && !L.stage && count <= (size_t) mmq::kGatherGroupMax;
+-    }
+-    int active_stage_bufs() const { return stage_count; }
+-    size_t extra_stage_bytes() const {
+-        const size_t extra = stage_count > d.stage_bufs ? (size_t) (stage_count - d.stage_bufs) : 0;
+-        const size_t wp_b = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+-        return extra * ((size_t) core::cuda_malloc_bytes(d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_b));
+-    }
+-
+-    // peer_share.cpp
+-    void stage_group(const Layer& L, const std::vector<std::pair<const uint8_t*, bool>>& blobs, int b);
+-    void products(const Layer& L, const Launch& l, int sb, int b, bool wait_out, cudaStream_t ps);
+-    // peer_share_bufs.cpp
+-    bool ensure_act();
+-    int ensure_nonreduce_out();
+-    void free_lazy_out();
+-    void free_extra_stage();
+-    int64_t fit_launch_rows(int n_tokens, bool want_reduce) const;
+-    bool ensure_launch_bufs(int64_t want_rows);
+-    bool ensure_act_dev(size_t need);
+-    bool ensure_reduce(size_t need);
+-    void ensure_extra_stage(int prepared_n);
+-    void free_reduce();
+-    ~Impl();
+-};
+-
+-}  // namespace basalt::prefill
+diff --git a/tests/core/expert_tier_grow_test.cpp b/tests/core/expert_tier_grow_test.cpp
+index b30a91e39..323271116 100644
+--- a/tests/core/expert_tier_grow_test.cpp
++++ b/tests/core/expert_tier_grow_test.cpp
+@@ -9,7 +9,6 @@
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "basalt/platform/memory.hpp"
+-#include "basalt/prefill/moe_mmq.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -413,104 +412,6 @@ int main() {
+         }
+     }
+ 
+-    // 4c. ExpertTier::tune_share preserves explicit asymmetric per-card peer_reserves_mib (both tight and loose).
+-    if (n_dev >= 2) {
+-        uint64_t free1 = 0, total1 = 0;
+-        std::string why1;
+-        CHECK(cudaSetDevice(1) == cudaSuccess);
+-        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+-        CHECK(cudaSetDevice(0) == cudaSuccess);
+-        constexpr uint64_t kShareStride = 4ull << 20;
+-        constexpr int kShareTokens = 4096;
+-        prefill::PeerShare::Dims ref_base;
+-        ref_base.n_embd = kDim;
+-        ref_base.n_ff = kDim;
+-        ref_base.group_bytes = (size_t) kShareStride * (size_t) ref_base.launch_experts;
+-        ref_base.act_bytes = prefill::mmq::q8_bytes(kShareTokens, kDim);
+-        ref_base.max_tokens = kShareTokens;
+-        ref_base.max_rows = (int64_t) kShareTokens * 4;
+-        ref_base.n_expert = kExperts;
+-        const uint64_t base_peer = prefill::PeerShare::peer_bytes(ref_base);
+-        // Leave enough room for open_plain + base PeerShare + peer slots, with < acc_keep (84 MiB) above tight_mib.
+-        const uint64_t headroom = base_peer + (64ull << 20) + (uint64_t) kExperts * one_each;
+-        if (mem1_ok && free1 > headroom + (256ull << 20)) {
+-            const int tight_mib = (int) ((free1 - headroom) >> 20);
+-
+-            int tight_cap = 0, loose_cap = 0;
+-            // Tight per-card reserve {tight_mib, 64} with small scalar default 64: must not grow above base_peer.
+-            {
+-                core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "peer-reserve-tight");
+-                sp.diag_tier_ram = kExperts;
+-                sp.diag_tier_vram = 4;
+-                sp.share_stride = kShareStride;
+-                sp.share_max_tokens = kShareTokens;
+-                sp.peer_reserve_mib = 64;
+-                sp.peer_reserves_mib = {tight_mib, 64};
+-                sp.gpus.mode = program::GpuMode::Peer;
+-                sp.gpus.cards.resize(2);
+-                sp.gpus.cards[0].device = 0;
+-                sp.gpus.cards[1].device = 1;
+-                auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
+-                core::LoadPlan plan;
+-                core::ExpertTier::Reserve res;
+-                bool ok = tier.open(res, h_rows, plan, err);
+-                if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+-                if (!ok) std::fprintf(stderr, "peer-reserve-tight: %s\n", err.c_str());
+-                CHECK(ok);
+-                if (ok && tier.peer_share()) {
+-                    const prefill::PeerShare::Dims& td = tier.peer_share()->dims();
+-                    const uint64_t tight_bytes = (uint64_t) tight_mib << 20;
+-                    CHECK(td.peer_reserve_bytes == tight_bytes);
+-                    CHECK(prefill::PeerShare::peer_bytes(td) <= base_peer);
+-                    uint64_t f_after = 0, t_after = 0;
+-                    CHECK(cudaSetDevice(1) == cudaSuccess);
+-                    CHECK(core::device_memory(-1, f_after, t_after, why1));
+-                    CHECK(cudaSetDevice(0) == cudaSuccess);
+-                    CHECK(f_after >= tight_bytes);
+-                    // Any dynamic staging estimated by stage_capacity must fit strictly above tight_bytes.
+-                    tight_cap = tier.peer_share()->stage_capacity(kShareTokens);
+-                    const int rpb = td.stage_experts > 0 ? td.stage_experts : td.launch_experts;
+-                    const int extra_bufs = std::max(0, tight_cap / rpb - td.stage_bufs);
+-                    CHECK((uint64_t) extra_bufs * (uint64_t) td.group_bytes <= f_after - tight_bytes);
+-                }
+-            }
+-            // Flipped asymmetric list {64, tight_mib} with high scalar default tight_mib: peer 0 uses 64 MiB and grows.
+-            {
+-                core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "peer-reserve-loose");
+-                sp.diag_tier_ram = kExperts;
+-                sp.diag_tier_vram = 4;
+-                sp.share_stride = kShareStride;
+-                sp.share_max_tokens = kShareTokens;
+-                sp.peer_reserve_mib = tight_mib;
+-                sp.peer_reserves_mib = {64, tight_mib};
+-                sp.gpus.mode = program::GpuMode::Peer;
+-                sp.gpus.cards.resize(2);
+-                sp.gpus.cards[0].device = 0;
+-                sp.gpus.cards[1].device = 1;
+-                auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
+-                core::LoadPlan plan;
+-                core::ExpertTier::Reserve res;
+-                bool ok = tier.open(res, h_rows, plan, err);
+-                if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+-                if (!ok) std::fprintf(stderr, "peer-reserve-loose: %s\n", err.c_str());
+-                CHECK(ok);
+-                if (ok && tier.peer_share()) {
+-                    const prefill::PeerShare::Dims& td = tier.peer_share()->dims();
+-                    CHECK(td.peer_reserve_bytes == (64ull << 20));
+-                    CHECK(prefill::PeerShare::peer_bytes(td) > base_peer);
+-                    CHECK(td.stage_bufs == 4 && td.launch_rows == 4096);
+-                    uint64_t f_after = 0, t_after = 0;
+-                    CHECK(cudaSetDevice(1) == cudaSuccess);
+-                    CHECK(core::device_memory(-1, f_after, t_after, why1));
+-                    CHECK(cudaSetDevice(0) == cudaSuccess);
+-                    CHECK(f_after >= (64ull << 20));
+-                    loose_cap = tier.peer_share()->stage_capacity(kShareTokens);
+-                    CHECK(tight_cap < loose_cap);
+-                }
+-            }
+-        }
+-    }
+-
+     // 5-7. Multi-class bin-packing (D2D BFS relocation), homes-mode isolation, plan_ext_classes rank_off,
+     //      and full-card weighted-base rebalancing.
+     {
+diff --git a/tests/core/tier_policy_test.cpp b/tests/core/tier_policy_test.cpp
+index f3675cf80..e1fb3fd94 100644
+--- a/tests/core/tier_policy_test.cpp
++++ b/tests/core/tier_policy_test.cpp
+@@ -925,26 +925,6 @@ int main() {
+         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
+         CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
+     }
+-    // prompt-share tuning budget preserves per-card asymmetric reserves before growing above base_peer
+-    {
+-        constexpr uint64_t MiB = 1ull << 20;
+-        const uint64_t base_peer = 400 * MiB, acc_keep = 400 * MiB;
+-        // Two peers with identical 2,600 MiB free VRAM and asymmetric reserves {450 MiB, 2,600 MiB}:
+-        // peer 0 can grow above base_peer while leaving 450 + 400 MiB free; peer 1 is capped at base_peer.
+-        const uint64_t b0 = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 0);
+-        const uint64_t b1 = peer_share_tune_budget(2600 * MiB, base_peer, 2600 * MiB, acc_keep, 0);
+-        CHECK(b0 == 2150 * MiB);
+-        CHECK(b1 == base_peer);
+-        // When post-pin free VRAM is already below the pre-pin reserve, candidates <= base_peer still fit (freeing VRAM)
+-        // while keeping acc_keep intact, and growth above base_peer stays blocked.
+-        const uint64_t b_tight = peer_share_tune_budget(359 * MiB, 404 * MiB, 600 * MiB, acc_keep, 0);
+-        CHECK(b_tight == 363 * MiB && b_tight < 404 * MiB);
+-        // Prefill keep adds to both acc_keep and grow_keep without double counting.
+-        const uint64_t b_pf = peer_share_tune_budget(2600 * MiB, base_peer, 450 * MiB, acc_keep, 200 * MiB);
+-        CHECK(b_pf == 1950 * MiB);
+-        // Extreme shortage yields 0.
+-        CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
+-    }
+ 
+     if (g_fail) return 1;
+     std::printf("tier_policy_test: ok\n");
+diff --git a/tests/prefill/peer_share_parity.cu b/tests/prefill/peer_share_parity.cu
+index d1457a213..9629816d4 100644
+--- a/tests/prefill/peer_share_parity.cu
++++ b/tests/prefill/peer_share_parity.cu
+@@ -3,8 +3,6 @@
+ // large MoE (4096 x 2048, six experts a token). Half the experts sit in the second card's memory, half in pinned host
+ // memory. Checks every row, the rows' independence from how the share cuts its launches, and prints the products' rates
+ // on each card. Exit 77 without two GPUs.
+-#include "basalt/core/alloc_granule.hpp"
+-#include "basalt/core/card_link.hpp"
+ #include "basalt/core/device.hpp"
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/ggml/ggml.h"
+@@ -14,8 +12,6 @@
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+-#include <atomic>
+-#include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+@@ -23,13 +19,8 @@
+ #include <random>
+ #include <stdexcept>
+ #include <string>
+-#include <thread>
+ #include <vector>
+ 
+-namespace basalt::core::detail {
+-void reject_peer_pair_for_test(int a, int b);
+-}  // namespace basalt::core::detail
+-
+ namespace {
+ namespace mmq = basalt::prefill::mmq;
+ 
+@@ -522,395 +513,6 @@ int main() {
+                 cudaStreamDestroy(st_cpu);
+                 cudaEventDestroy(ev_ready);
+             }
+-
+-            // Decoupled stage_experts < launch_experts with fused_act + reduce_primary: exercises zero-copy wide
+-            // launches, fused act_quant, dynamic low-T shrink/extra_stage expansion, release_reduce(), high-T regrow,
+-            // done_event(), and lazy fallback when !use_reduce or !act_quant.
+-            {
+-                basalt::prefill::PeerShare::Dims dd = d;
+-                dd.launch_experts = 16;
+-                dd.stage_experts = 4;
+-                dd.launch_rows = 2048;
+-                dd.stage_bufs = 2;
+-                dd.bufs = 3;
+-                dd.group_bytes = g.stride * (size_t) dd.stage_experts;
+-                dd.fused_act = true;
+-                dd.reduce_primary = true;
+-                basalt::prefill::PeerShare dyn;
+-                if (!dyn.open(0, 1, dd, err)) throw std::runtime_error(err);
+-                if (!dyn.done_event() || dyn.stage_capacity() != 8) ++fail;
+-                basalt::prefill::PeerShare::Layer Lf = Lz;
+-                Lf.act_quant = [](const float* gu, void* hq, const basalt::prefill::PeerShare::Launch& lv, void* stream) {
+-                    mmq::swiglu_clamped_quantize(gu, nullptr, hq, kDown, lv.rows, FF, 0.0f, stream, nullptr, true);
+-                };
+-                // 1) High-T run with fused act_quant + peer reduction
+-                dyn.prepare(Lf, ex);
+-                cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+-                basalt::prefill::PeerShare::Reduce red_hi{dw, (int64_t) T * K, dacc, false};
+-                if (!dyn.run(Lf, dx, T, ex, ddst, st, err, &red_hi)) throw std::runtime_error(err);
+-                if (!dyn.join(st, err)) throw std::runtime_error(err);
+-                ck(cudaStreamSynchronize(st), "dyn hi");
+-                std::vector<float> got_hi((size_t) T * N);
+-                cudaMemcpy(got_hi.data(), dacc, got_hi.size() * 4, cudaMemcpyDeviceToHost);
+-                double fmax_rel = 0;
+-                for (int t = 0; t < T; ++t) {
+-                    double nrm = 0;
+-                    for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+-                    for (int c = 0; c < N; ++c) {
+-                        const double df = std::fabs((double) got_hi[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+-                        fmax_rel = std::max(fmax_rel, df / std::max(nrm, 1e-30));
+-                    }
+-                }
+-                // 2) Low-T transition (T/4) triggers dynamic launch-buffer/d_acc/d_act shrink + extra staging expansion
+-                const int T_lo = T / 4;
+-                std::vector<std::vector<int32_t>> tok_lo(E), pair_lo(E);
+-                std::vector<basalt::prefill::PeerShare::Expert> ex_lo = ex;
+-                for (int e = 0; e < E; ++e) {
+-                    for (size_t j = 0; j < tok[(size_t) e].size(); ++j) {
+-                        if (tok[(size_t) e][j] < T_lo) {
+-                            tok_lo[(size_t) e].push_back(tok[(size_t) e][j]);
+-                            pair_lo[(size_t) e].push_back(rt.pairs[(size_t) e][j]);
+-                        }
+-                    }
+-                    ex_lo[(size_t) e].tok = tok_lo[(size_t) e].data();
+-                    ex_lo[(size_t) e].pair = pair_lo[(size_t) e].data();
+-                    ex_lo[(size_t) e].n = (int) tok_lo[(size_t) e].size();
+-                }
+-                dyn.prepare(Lf, ex_lo);
+-                cudaMemsetAsync(dacc, 0, (size_t) T_lo * N * 4, st);
+-                basalt::prefill::PeerShare::Reduce red_lo{dw, (int64_t) T * K, dacc, false};
+-                if (!dyn.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_lo)) throw std::runtime_error(err);
+-                if (!dyn.join(st, err)) throw std::runtime_error(err);
+-                // Second low-T layer exercises prepare() with the expanded staging ring
+-                const int cap_after_lo = dyn.stage_capacity();
+-                dyn.prepare(Lf, ex_lo);
+-                cudaMemsetAsync(dacc, 0, (size_t) T_lo * N * 4, st);
+-                red_lo.active = false;
+-                if (!dyn.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_lo)) throw std::runtime_error(err);
+-                if (!dyn.join(st, err)) throw std::runtime_error(err);
+-                ck(cudaStreamSynchronize(st), "dyn lo");
+-                std::vector<float> got_lo((size_t) T_lo * N);
+-                cudaMemcpy(got_lo.data(), dacc, got_lo.size() * 4, cudaMemcpyDeviceToHost);
+-                double lmax_rel = 0;
+-                for (int t = 0; t < T_lo; ++t) {
+-                    double nrm = 0;
+-                    for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+-                    for (int c = 0; c < N; ++c) {
+-                        const double df = std::fabs((double) got_lo[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+-                        lmax_rel = std::max(lmax_rel, df / std::max(nrm, 1e-30));
+-                    }
+-                }
+-                // 3) release_reduce() + regrow back to high-T + lazy !use_reduce & !act_quant fallbacks
+-                dyn.release_reduce();
+-                if (dyn.stage_capacity() != 8) ++fail;
+-                cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
+-                if (!dyn.run(Lz, dx, T, ex, ddst, st, err)) throw std::runtime_error(err);
+-                if (!dyn.join(st, err)) throw std::runtime_error(err);
+-                ck(cudaStreamSynchronize(st), "dyn fallback");
+-                std::printf("peer share dynamic (16x4, fused_act+reduce_primary, cap_lo=%d, hi_active=%d, lo_active=%d): "
+-                            "hi max rel %.3g, lo max rel %.3g\n",
+-                            cap_after_lo, (int) red_hi.active, (int) red_lo.active, fmax_rel, lmax_rel);
+-                if (!red_hi.active || !red_lo.active || cap_after_lo < 8 || fmax_rel > 2e-3 || lmax_rel > 2e-3) ++fail;
+-
+-                // 4) Delayed worker in prepare() + fast-path run() growth + explicit peer_reserve_bytes enforcement:
+-                // Hold a modest peer hog above a high peer_reserve_bytes so warm-up allocates d_acc without growing
+-                // extra stage buffers; then prepare() with a delayed Layer::stage callback, free the hog while the
+-                // worker is inside stage_group(), and run() so ensure_extra_stage() grows while launch/act/reduce hit
+-                // their fast paths, stopping strictly above peer_reserve_bytes.
+-                {
+-                    basalt::prefill::PeerShare::Dims dr = d;
+-                    dr.max_tokens = T_lo;
+-                    dr.max_rows = (int64_t) T * K;
+-                    dr.act_bytes = mmq::q8_bytes(T_lo, N);
+-                    dr.launch_experts = 4;
+-                    dr.stage_experts = 4;
+-                    dr.launch_rows = 1024;
+-                    dr.stage_bufs = 2;
+-                    dr.bufs = 3;
+-                    dr.group_bytes = g.stride * 4;
+-                    dr.fused_act = true;
+-                    dr.reduce_primary = true;
+-                    const size_t open_b = (size_t) basalt::prefill::PeerShare::peer_bytes(dr);
+-                    const size_t acc_lo_b = (size_t) T_lo * (size_t) N * 4;
+-                    const size_t wp_b = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+-                    const size_t one_sb =
+-                        (size_t) basalt::core::cuda_malloc_bytes(dr.group_bytes) +
+-                        (size_t) basalt::core::cuda_malloc_bytes(wp_b);
+-                    const size_t hog_b = 2 * one_sb + (48ull << 20);
+-                    size_t free1 = 0, total1 = 0;
+-                    {
+-                        const basalt::core::OnDevice op(1);
+-                        ck(cudaMemGetInfo(&free1, &total1), "meminfo peer reserve");
+-                    }
+-                    if (free1 > open_b + hog_b + acc_lo_b + one_sb + (128ull << 20)) {
+-                        void* hog = nullptr;
+-                        {
+-                            const basalt::core::OnDevice op(1);
+-                            ck(cudaMalloc(&hog, hog_b), "peer hog");
+-                            ck(cudaMemGetInfo(&free1, &total1), "meminfo after hog");
+-                        }
+-                        // Leave 48 MiB above peer_reserve_bytes after open+d_acc so warm-up reduces cleanly and keeps
+-                        // free >= peer_reserve_bytes across lazy MMQ fixup pool allocations, while extra staging waits
+-                        // for the hog to be freed (needs 48 MiB headroom + one_sb).
+-                        dr.peer_reserve_bytes = free1 - open_b - acc_lo_b - (48ull << 20);
+-                        basalt::prefill::PeerShare dyn_race;
+-                        if (!dyn_race.open(0, 1, dr, err)) {
+-                            const basalt::core::OnDevice op(1);
+-                            cudaFree(hog);
+-                            throw std::runtime_error(err);
+-                        }
+-                        // Warm-up run allocates d_acc while hog holds free VRAM below peer_reserve + headroom + one_sb.
+-                        cudaMemsetAsync(dacc, 0, acc_lo_b, st);
+-                        basalt::prefill::PeerShare::Reduce red_w{dw, (int64_t) T * K, dacc, false};
+-                        if (!dyn_race.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_w)) throw std::runtime_error(err);
+-                        if (!dyn_race.join(st, err)) throw std::runtime_error(err);
+-                        ck(cudaStreamSynchronize(st), "race warmup");
+-                        const int cap_before = dyn_race.stage_capacity();
+-                        const int cap_est_before = dyn_race.stage_capacity(T_lo);
+-                        size_t free_warm = 0;
+-                        {
+-                            const basalt::core::OnDevice op(1);
+-                            ck(cudaMemGetInfo(&free_warm, &total1), "meminfo after warmup");
+-                        }
+-
+-                        std::atomic<bool> worker_entered{false};
+-                        std::atomic<int> stage_calls{0};
+-                        basalt::prefill::PeerShare::Layer L_delayed = Lf;
+-                        L_delayed.zero_copy = false;
+-                        L_delayed.stage = [&](const std::vector<std::pair<const uint8_t*, bool>>& blobs,
+-                                              uint8_t* stage_buf, void* stream) {
+-                            const int idx = stage_calls.fetch_add(1, std::memory_order_relaxed);
+-                            if (idx == 0) worker_entered.store(true, std::memory_order_release);
+-                            if (idx < 2) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+-                            for (size_t i = 0; i < blobs.size(); ++i)
+-                                cudaMemcpyAsync(stage_buf + g.stride * i, blobs[i].first, g.bytes,
+-                                                blobs[i].second ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+-                                                (cudaStream_t) stream);
+-                        };
+-                        dyn_race.prepare(L_delayed, ex_lo);
+-                        const auto t_wait0 = std::chrono::steady_clock::now();
+-                        while (!worker_entered.load(std::memory_order_acquire) &&
+-                               std::chrono::steady_clock::now() - t_wait0 < std::chrono::seconds(2))
+-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-                        const bool saw_worker = worker_entered.load(std::memory_order_acquire);
+-                        {
+-                            const basalt::core::OnDevice op(1);
+-                            ck(cudaFree(hog), "free peer hog");
+-                            hog = nullptr;
+-                        }
+-                        cudaMemsetAsync(dacc, 0, acc_lo_b, st);
+-                        basalt::prefill::PeerShare::Reduce red_r{dw, (int64_t) T * K, dacc, false};
+-                        if (!dyn_race.run(L_delayed, dx, T_lo, ex_lo, ddst, st, err, &red_r))
+-                            throw std::runtime_error(err);
+-                        if (!dyn_race.join(st, err)) throw std::runtime_error(err);
+-                        ck(cudaStreamSynchronize(st), "race growth");
+-                        const int cap_after = dyn_race.stage_capacity();
+-                        size_t free_after = 0;
+-                        {
+-                            const basalt::core::OnDevice op(1);
+-                            ck(cudaMemGetInfo(&free_after, &total1), "meminfo after growth");
+-                        }
+-                        dyn_race.release_reduce();
+-                        std::vector<float> got_r((size_t) T_lo * N);
+-                        cudaMemcpy(got_r.data(), dacc, got_r.size() * 4, cudaMemcpyDeviceToHost);
+-                        double r_rel = 0;
+-                        for (int t = 0; t < T_lo; ++t) {
+-                            double nrm = 0;
+-                            for (int c = 0; c < N; ++c)
+-                                nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+-                            for (int c = 0; c < N; ++c) {
+-                                const double df = std::fabs((double) got_r[(size_t) t * N + c] -
+-                                                            (double) got_acc[(size_t) t * N + c]);
+-                                r_rel = std::max(r_rel, df / std::max(nrm, 1e-30));
+-                            }
+-                        }
+-                        const bool reserve_kept = free_warm >= dr.peer_reserve_bytes && free_after >= dr.peer_reserve_bytes;
+-                        std::printf("peer share delayed-worker growth + reserve (worker=%d, cap %d->%d [est0=%d], "
+-                                    "free_warm=%.0f free_after=%.0f MiB >= res=%.0f MiB [%d]): max rel %.3g\n",
+-                                    (int) saw_worker, cap_before, cap_after, cap_est_before,
+-                                    (double) free_warm / 1048576.0, (double) free_after / 1048576.0,
+-                                    (double) dr.peer_reserve_bytes / 1048576.0, (int) reserve_kept, r_rel);
+-                        if (!saw_worker || !red_w.active || !red_r.active || cap_before != 8 || cap_est_before != 8 ||
+-                            cap_after <= 8 || cap_after >= 36 || !reserve_kept || r_rel > 2e-3)
+-                            ++fail;
+-                    }
+-                }
+-
+-                // 5) Small chunk grows optional staging, then prepare() + run() at a larger chunk WITHOUT
+-                // release_reduce() in between: optional staging must be reclaimed before regrowing launch/act/reduce
+-                // buffers so parity holds, final capacity stays within the budget derived from free VRAM at open(),
+-                // and GPU 1 free VRAM stays >= peer_reserve_bytes. Run on both native P2P and rejected-pair fallback.
+-                auto run_prepared_regrow = [&](const char* tag) {
+-                    basalt::prefill::PeerShare::Dims dg = d;
+-                    dg.launch_experts = 16;
+-                    dg.stage_experts = 4;
+-                    dg.launch_rows = 2048;
+-                    dg.stage_bufs = 2;
+-                    dg.bufs = 3;
+-                    dg.group_bytes = g.stride * 4;
+-                    dg.fused_act = true;
+-                    dg.reduce_primary = true;
+-                    const int base_cap = dg.stage_bufs * dg.stage_experts;
+-                    const size_t open_b = (size_t) basalt::prefill::PeerShare::peer_bytes(dg);
+-                    const size_t acc_hi_b = (size_t) T * (size_t) N * 4;
+-                    const size_t acc_lo_b = (size_t) T_lo * (size_t) N * 4;
+-                    const size_t wp_b = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+-                    const size_t one_sb_need =
+-                        basalt::core::cuda_malloc_bytes(dg.group_bytes) + basalt::core::cuda_malloc_bytes(wp_b);
+-                    size_t free1 = 0, total1 = 0;
+-                    {
+-                        const basalt::core::OnDevice op(1);
+-                        ck(cudaMemGetInfo(&free1, &total1), "meminfo prepared regrow");
+-                    }
+-                    if (free1 <= open_b + acc_hi_b + (224ull << 20)) return;
+-                    // Leave 96 MiB above peer_bytes + acc_hi (48 MiB extra-stage headroom + 48 MiB slack) so both
+-                    // small and regrown chunks stay strictly above peer_reserve_bytes even across lazy MMQ fixup
+-                    // pool allocations while T_lo still expands optional staging above cap_hi.
+-                    dg.peer_reserve_bytes = free1 - open_b - acc_hi_b - (96ull << 20);
+-                    basalt::prefill::PeerShare dyn_rg;
+-                    if (!dyn_rg.open(0, 1, dg, err)) throw std::runtime_error(err);
+-                    size_t free_open = 0;
+-                    {
+-                        const basalt::core::OnDevice op(1);
+-                        ck(cudaMemGetInfo(&free_open, &total1), "meminfo after open");
+-                    }
+-                    // Derive the exact upper bound on extra stage buffers that can fit at full T above reserve + 48 MiB.
+-                    auto gran = [](size_t b) { return (size_t) basalt::core::cuda_malloc_bytes(b); };
+-                    const size_t lb_2048 = gran(mmq::q8_bytes(2048, N)) + gran((size_t) 2048 * N * 4) +
+-                                           gran((size_t) 2048 * FF * 2 * 4) + gran(mmq::q8_bytes(2048, FF));
+-                    const size_t lb_1024 = gran(mmq::q8_bytes(1024, N)) + gran((size_t) 1024 * N * 4) +
+-                                           gran((size_t) 1024 * FF * 2 * 4) + gran(mmq::q8_bytes(1024, FF));
+-                    const size_t extra_keep = dg.peer_reserve_bytes + (48ull << 20);
+-                    const size_t reduce_keep = dg.peer_reserve_bytes + (32ull << 20);
+-                    const size_t step_save = free_open < acc_hi_b + reduce_keep ? (lb_2048 - lb_1024) : 0;
+-                    const size_t pool_hi = free_open + step_save + (4ull << 20);
+-                    const size_t avail_hi = pool_hi > acc_hi_b + extra_keep ? (pool_hi - acc_hi_b - extra_keep) : 0;
+-                    const int max_extra = basalt::prefill::PeerShare::kMaxStageBufs - dg.stage_bufs;
+-                    const int cap_hi_max =
+-                        base_cap + (int) std::min<size_t>(avail_hi / one_sb_need, (size_t) max_extra) * dg.stage_experts;
+-
+-                    // Small chunk shrinks d_act/launch_bufs/d_acc and grows optional staging strictly above reserve.
+-                    dyn_rg.prepare(Lf, ex_lo);
+-                    cudaMemsetAsync(dacc, 0, acc_lo_b, st);
+-                    basalt::prefill::PeerShare::Reduce red_s{dw, (int64_t) T * K, dacc, false};
+-                    if (!dyn_rg.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_s)) throw std::runtime_error(err);
+-                    if (!dyn_rg.join(st, err)) throw std::runtime_error(err);
+-                    ck(cudaStreamSynchronize(st), "prepared regrow small");
+-                    const int cap_lo_rg = dyn_rg.stage_capacity();
+-                    size_t free_lo_rg = 0;
+-                    {
+-                        const basalt::core::OnDevice op(1);
+-                        ck(cudaMemGetInfo(&free_lo_rg, &total1), "meminfo after small");
+-                    }
+-                    // Immediately prepare and run full T chunk with NO release_reduce() in between.
+-                    dyn_rg.prepare(Lf, ex);
+-                    cudaMemsetAsync(dacc, 0, acc_hi_b, st);
+-                    basalt::prefill::PeerShare::Reduce red_b{dw, (int64_t) T * K, dacc, false};
+-                    if (!dyn_rg.run(Lf, dx, T, ex, ddst, st, err, &red_b)) throw std::runtime_error(err);
+-                    if (!dyn_rg.join(st, err)) throw std::runtime_error(err);
+-                    ck(cudaStreamSynchronize(st), "prepared regrow large");
+-                    const int cap_hi_rg = dyn_rg.stage_capacity();
+-                    size_t free_hi_rg = 0;
+-                    {
+-                        const basalt::core::OnDevice op(1);
+-                        ck(cudaMemGetInfo(&free_hi_rg, &total1), "meminfo after large");
+-                    }
+-                    dyn_rg.release_reduce();
+-                    std::vector<float> got_rg((size_t) T * N);
+-                    cudaMemcpy(got_rg.data(), dacc, got_rg.size() * 4, cudaMemcpyDeviceToHost);
+-                    double rg_rel = 0;
+-                    for (int t = 0; t < T; ++t) {
+-                        double nrm = 0;
+-                        for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+-                        for (int c = 0; c < N; ++c) {
+-                            const double df = std::fabs((double) got_rg[(size_t) t * N + c] -
+-                                                        (double) got_acc[(size_t) t * N + c]);
+-                            rg_rel = std::max(rg_rel, df / std::max(nrm, 1e-30));
+-                        }
+-                    }
+-                    const bool lo_ok = free_lo_rg >= dg.peer_reserve_bytes;
+-                    const bool hi_ok = free_hi_rg >= dg.peer_reserve_bytes;
+-                    std::printf("peer share prepared regrowth [%s] (p2p=%d, cap %d->%d <= max=%d, free0=%.0f open=%.0f "
+-                                "lo=%.0f [%d] hi=%.0f >= res=%.0f MiB [%d], active=%d/%d): max rel %.3g\n",
+-                                tag, (int) dyn_rg.p2p_active(), cap_lo_rg, cap_hi_rg, cap_hi_max,
+-                                (double) free1 / 1048576.0, (double) free_open / 1048576.0,
+-                                (double) free_lo_rg / 1048576.0, (int) lo_ok, (double) free_hi_rg / 1048576.0,
+-                                (double) dg.peer_reserve_bytes / 1048576.0, (int) hi_ok, (int) red_s.active,
+-                                (int) red_b.active, rg_rel);
+-                    if (!red_s.active || !red_b.active || cap_lo_rg <= base_cap || cap_hi_rg < base_cap ||
+-                        cap_hi_rg > cap_hi_max || cap_hi_rg >= cap_lo_rg || !lo_ok || !hi_ok || rg_rel > 2e-3)
+-                        ++fail;
+-                };
+-                run_prepared_regrow("p2p");
+-
+-                // A peer pair rejected by card_link's integrity probe must not be re-enabled by PeerShare::open() and
+-                // must complete raw, reduced, and prepared-regrowth runs accurately on the mapped-host fallback.
+-                {
+-                    int driver_can = 0;
+-                    (void) cudaDeviceCanAccessPeer(&driver_can, 0, 1);
+-                    (void) cudaGetLastError();
+-                    basalt::core::detail::reject_peer_pair_for_test(0, 1);
+-                    const bool query_rejected =
+-                        !basalt::core::can_access_peer(0, 1) && !basalt::core::can_access_peer(1, 0);
+-                    basalt::prefill::PeerShare rej;
+-                    if (!rej.open(0, 1, d, err)) throw std::runtime_error(err);
+-                    const bool p2p_off = !rej.p2p_active();
+-                    bool stayed_disabled = true;
+-                    if (driver_can) {
+-                        const basalt::core::OnDevice od(0);
+-                        // A buggy open() that re-enables peer access makes this return cudaErrorPeerAccessAlreadyEnabled.
+-                        const cudaError_t en_err = cudaDeviceEnablePeerAccess(1, 0);
+-                        stayed_disabled = (en_err == cudaSuccess);
+-                        if (en_err == cudaSuccess) {
+-                            ck(cudaDeviceDisablePeerAccess(1), "re-disable peer access");
+-                        } else {
+-                            (void) cudaGetLastError();
+-                        }
+-                    }
+-
+-                    // Non-reduced mapped-host fallback (dxq -> hxq -> d_act)
+-                    cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
+-                    if (!rej.run(L, dx, T, ex, ddst, st, err)) throw std::runtime_error(err);
+-                    if (!rej.join(st, err)) throw std::runtime_error(err);
+-                    ck(cudaStreamSynchronize(st), "rejected fallback raw");
+-                    std::vector<float> block_rej((size_t) T * K * N), got_rej((size_t) T * K * N);
+-                    cudaMemcpy(block_rej.data(), ddst, block_rej.size() * 4, cudaMemcpyDeviceToHost);
+-                    size_t rr = 0;
+-                    for (int e = 0; e < E; ++e)
+-                        for (int32_t p : rt.pairs[(size_t) e])
+-                            std::memcpy(got_rej.data() + (size_t) p * N, block_rej.data() + N * rr++, (size_t) N * 4);
+-                    const Err er_raw = compare(got_rej, first, rt);
+-
+-                    // Reduced mapped-host fallback (w_main -> hw -> w_dev and dxq -> hxq -> d_act)
+-                    cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+-                    basalt::prefill::PeerShare::Reduce red_rej{dw, (int64_t) T * K, dacc, false};
+-                    if (!rej.run(Lz, dx, T, ex, ddst, st, err, &red_rej)) throw std::runtime_error(err);
+-                    if (!rej.join(st, err)) throw std::runtime_error(err);
+-                    ck(cudaStreamSynchronize(st), "rejected fallback reduced");
+-                    rej.release_reduce();
+-                    std::vector<float> got_rej_acc((size_t) T * N);
+-                    cudaMemcpy(got_rej_acc.data(), dacc, got_rej_acc.size() * 4, cudaMemcpyDeviceToHost);
+-                    double rej_red_rel = 0;
+-                    for (int t = 0; t < T; ++t) {
+-                        double nrm = 0;
+-                        for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+-                        for (int c = 0; c < N; ++c) {
+-                            const double df = std::fabs((double) got_rej_acc[(size_t) t * N + c] -
+-                                                        (double) got_acc[(size_t) t * N + c]);
+-                            rej_red_rel = std::max(rej_red_rel, df / std::max(nrm, 1e-30));
+-                        }
+-                    }
+-                    std::printf("peer share rejected-pair fallback (driver_can=%d, query_rej=%d, p2p=%d, "
+-                                "stayed_disabled=%d, active=%d): raw %lld/%lld bitwise (max rel %.3g), red max rel %.3g\n",
+-                                driver_can, (int) query_rejected, (int) rej.p2p_active(), (int) stayed_disabled,
+-                                (int) red_rej.active, (long long) er_raw.same, (long long) er_raw.n, er_raw.max_rel,
+-                                rej_red_rel);
+-                    if (!query_rejected || !p2p_off || !stayed_disabled || !red_rej.active || er_raw.max_rel > 1e-2 ||
+-                        rej_red_rel > 1e-5)
+-                        ++fail;
+-                    run_prepared_regrow("fallback");
+-                }
+-            }
+             cudaFree(dw);
+             cudaFree(dacc);
+         }

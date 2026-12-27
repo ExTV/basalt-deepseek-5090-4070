@@ -1,0 +1,127 @@
+--- a/include/basalt/kernels/elementwise.hpp
++++ b/include/basalt/kernels/elementwise.hpp
+@@ -102,6 +102,9 @@
+ /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
+ /// operation, which is submitted separately and costs a flush per node).
+ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
++/// [ds-layers] n floats as IEEE halves (clamped to the half range), and halves in mapped host memory back to floats.
++void floats_to_halves(uint16_t* dst, const float* src, int64_t n, void* stream);
++void halves_from_mapped(float* dst, const uint16_t* src, int64_t n, void* stream);
+ /// Copies `rows` contiguous rows of `cols` floats from `src` into strided `dst` (`dst + r * dst_ld`), where `dst` may
+ /// be device memory or a mapped portable host pointer.  `cols` and `dst_ld` must be multiples of 4 and both pointers
+ /// 16-byte aligned (float4 transfer).  Launched as a normal kernel node so it stays graph-safe.
+--- a/src/kernels/cuda/elementwise.cu
++++ b/src/kernels/cuda/elementwise.cu
+@@ -7,7 +7,9 @@
+ #include "basalt/kernels/f16_bits.hpp"
+ 
+ #include <cuda_runtime.h>
++#include <cuda_fp16.h>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -328,6 +330,28 @@
+     check_launch("copy_from_mapped");
+ }
+ 
++// [ds-layers] the second card's summed rows cross its link as halves
++__global__ void floats_to_halves_kernel(__half* __restrict__ dst, const float* __restrict__ src, int64_t n) {
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
++        dst[i] = __float2half(fminf(fmaxf(src[i], -65504.0f), 65504.0f));
++}
++__global__ void halves_from_mapped_kernel(float* __restrict__ dst, const volatile __half* src, int64_t n) {
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
++        dst[i] = __half2float(const_cast<const __half*>(src)[i]);
++}
++void floats_to_halves(uint16_t* dst, const float* src, int64_t n, void* stream) {
++    if (n <= 0) return;
++    const int blocks = (int) std::min<int64_t>((n + 255) / 256, 4096);
++    floats_to_halves_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((__half*) dst, src, n);
++    check_launch("floats_to_halves");
++}
++void halves_from_mapped(float* dst, const uint16_t* src, int64_t n, void* stream) {
++    if (n <= 0) return;
++    const int blocks = (int) std::min<int64_t>((n + 255) / 256, 64);
++    halves_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, (const volatile __half*) src, n);
++    check_launch("halves_from_mapped");
++}
++
+ __device__ __forceinline__ void accum_weighted_row_stage(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                                          const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                                          const int32_t* __restrict__ pair, int64_t width4, int64_t r,
+--- a/src/prefill/peer_share.cpp
++++ b/src/prefill/peer_share.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include <algorithm>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <deque>
+ #include <functional>
+ #include <mutex>
+@@ -76,6 +77,8 @@
+     float* w_dev = nullptr;
+     float* d_acc = nullptr;                 // on-demand peer-side [n_tokens, n_embd] accumulator (freed by release_reduce)
+     size_t d_acc_bytes = 0;
++    // [ds-layers] BASALT_PEER_HALF_ROWS=1: the summed rows leave the second card as halves (behind d_acc)
++    bool half_rows = false;
+     int32_t *ident = nullptr, *tok_dev = nullptr, *pair_dev = nullptr, *bounds_dev = nullptr;
+     std::unique_ptr<mmq::Context> ctx;
+     // pinned, portable; the activations and rows mapped too
+@@ -239,9 +242,9 @@
+             d_acc_bytes = 0;
+         }
+         size_t free_b = 0, total_b = 0;
+-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + kReduceHeadroom) return false;
++        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + (half_rows ? need / 2 : 0) + kReduceHeadroom) return false;
+         void* p = nullptr;
+-        if (cudaMalloc(&p, need) != cudaSuccess) {
++        if (cudaMalloc(&p, need + (half_rows ? need / 2 : 0)) != cudaSuccess) {
+             (void) cudaGetLastError();
+             return false;
+         }
+@@ -375,6 +378,7 @@
+     }
+     auto m = std::make_unique<Impl>();
+     m->d = d;
++    if (const char* hr = std::getenv("BASALT_PEER_HALF_ROWS")) m->half_rows = hr[0] == '1';
+     m->stage.assign((size_t) d.stage_bufs, nullptr);
+     m->w_ptrs.assign((size_t) d.stage_bufs, nullptr);
+     m->ev_staged.assign((size_t) d.stage_bufs, nullptr);
+@@ -726,6 +730,9 @@
+         }
+         if (use_reduce) {
+             const core::OnDevice op(m.peer);
++            const bool half = m.half_rows;
++            uint16_t* const acc16 = (uint16_t*) ((uint8_t*) m.d_acc + acc_bytes);
++            if (half) kernels::floats_to_halves(acc16, m.d_acc, (int64_t) (acc_bytes / 4), ps);
+             m.note_err(cudaEventRecord(m.ev_done[0], ps));
+             m.flush_stream(ps);
+             m.note_err(cudaStreamWaitEvent(so, m.ev_done[0], 0));
+@@ -734,13 +741,21 @@
+                 const int64_t nt = std::min<int64_t>(d.launch_rows, n_tokens - t0);
+                 const size_t bytes = (size_t) nt * (size_t) d.n_embd * 4;
+                 m.note_err(cudaStreamWaitEvent(so, m.ev_rows[b], 0));
+-                m.note_err(cudaMemcpyAsync(m.hrows[b], m.d_acc + (size_t) t0 * (size_t) d.n_embd, bytes,
+-                                           cudaMemcpyDeviceToHost, so));
++                if (half)
++                    m.note_err(cudaMemcpyAsync(m.hrows[b], acc16 + (size_t) t0 * (size_t) d.n_embd, bytes / 2,
++                                               cudaMemcpyDeviceToHost, so));
++                else
++                    m.note_err(cudaMemcpyAsync(m.hrows[b], m.d_acc + (size_t) t0 * (size_t) d.n_embd, bytes,
++                                               cudaMemcpyDeviceToHost, so));
+                 m.note_err(cudaEventRecord(m.ev_out[b], so));
+                 m.flush_stream(so);
+                 const core::OnDevice om(m.main);
+                 m.note_err(cudaStreamWaitEvent(mr, m.ev_out[b], 0));
+-                kernels::copy_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, m.hrows[b], (int64_t) (bytes / 4), mr);
++                if (half)
++                    kernels::halves_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, (const uint16_t*) m.hrows[b],
++                                                (int64_t) (bytes / 4), mr);
++                else
++                    kernels::copy_from_mapped(acc_dst + (size_t) t0 * (size_t) d.n_embd, m.hrows[b], (int64_t) (bytes / 4), mr);
+                 m.note_err(cudaGetLastError());
+                 m.note_err(cudaEventRecord(m.ev_rows[b], mr));
+                 m.flush_stream(mr);

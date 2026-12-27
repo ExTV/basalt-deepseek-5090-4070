@@ -1,6 +1,6 @@
 --- a/src/core/expert_tier_lookup.cpp
 +++ b/src/core/expert_tier_lookup.cpp
-@@ -796,7 +796,8 @@
+@@ -784,7 +784,8 @@
      if (s_.diag_tier_frozen) return 0;
      if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
      // with the RAM tier caching the file the bus stays with the reads and the promotions
@@ -12,7 +12,7 @@
      // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
 --- a/src/core/expert_tier_ram.cpp
 +++ b/src/core/expert_tier_ram.cpp
-@@ -325,7 +325,7 @@
+@@ -408,7 +408,7 @@
  // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
  // rather than activating a tiny bank that would starve wide-window fetches.
  void ExpertTier::open_fetch_scratch(bool after_reclaim) {

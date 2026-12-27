@@ -1,0 +1,187 @@
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/include/basalt/core/expert_tier.hpp basalt-ds-1227/include/basalt/core/expert_tier.hpp
+--- basalt-ds-1226/include/basalt/core/expert_tier.hpp	2026-12-26 02:21:40.054720683 +0300
++++ basalt-ds-1227/include/basalt/core/expert_tier.hpp	2026-12-26 13:06:58.606777123 +0300
+@@ -9,6 +9,7 @@
+ // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
+ // computed are copied into the main card's LRU on a side stream so the next token finds them there.
+ #pragma once
++#include <cstdlib>
+ #include <algorithm>
+ #include <vector>
+ 
+@@ -267,7 +268,15 @@
+     /// Keep a direct extension's mapped prefix for locate() while a prompt needs `bytes` above the floor.
+     /// With insufficient room or no direct tier, return false for the usual shrink/lend path.
+     bool keep_for_prompt(uint64_t bytes, uint64_t free_bytes);
+-    bool can_keep_for_prompt() const { return s_.keep_direct && direct_vram_ssd_ && ext_per_layer_ && homes_.main && !tier_failed_; }
++    bool can_keep_for_prompt() const {
++        return ((s_.keep_direct && direct_vram_ssd_) || keep_copies()) && ext_per_layer_ && homes_.main && !tier_failed_;
++    }
++    /// [ds-keep] BASALT_TIER_KEEP_COPIES=1: a prompt takes only the copy slots its workspaces need (the arena's tail)
++    /// instead of all of them; the kept copies serve the prompt and are still there when decode resumes.
++    static bool keep_copies() {
++        static const bool on = [] { const char* e = std::getenv("BASALT_TIER_KEEP_COPIES"); return e && *e && *e != '0'; }();
++        return on;
++    }
+     bool keeping_for_prompt() const { return !kept_direct_.empty(); }
+     void grow();
+     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/include/basalt/core/peer_experts.hpp basalt-ds-1227/include/basalt/core/peer_experts.hpp
+--- basalt-ds-1226/include/basalt/core/peer_experts.hpp	2026-12-26 02:59:26.816222047 +0300
++++ basalt-ds-1227/include/basalt/core/peer_experts.hpp	2026-12-26 13:08:29.525618021 +0300
+@@ -103,7 +103,9 @@
+     /// raised, and the row of open_plain's rows where the share's weighted sum per token goes, n_tok rows from there, in place
+     /// of one row per entry. The caller adds those rows to its own sum and reads no entry row of this card.
+     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
+-             std::string& err, const float* sum_w = nullptr, int64_t sum_row = -1);
++             std::string& err, const float* sum_w = nullptr, int64_t sum_row = -1, int64_t xq_off = -1);
++    // `xq_off` >= 0: the rows' q8_1 blocks sit that many bytes behind `x` in the same mapped buffer; the card copies
++    // them instead of quantizing the 32-bit rows (grouped layouts only).
+     /// The share raised last put its rows into the per-token sum (and planned at least one row).
+     bool summed() const { return sum_armed_ && sum_rows_ > 0; }
+     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/core/expert_tier_direct.cpp basalt-ds-1227/src/core/expert_tier_direct.cpp
+--- basalt-ds-1226/src/core/expert_tier_direct.cpp	2026-12-26 02:18:59.339292294 +0300
++++ basalt-ds-1227/src/core/expert_tier_direct.cpp	2026-12-26 13:06:58.607452685 +0300
+@@ -134,7 +134,7 @@
+         // A partial remap cannot serve decode. Retry the ordinary cold open.
+         shrink();
+     }
+-    if (direct_vram_ssd_ && s_.keep_direct && s_.lend_segment && vmm::supported()) {
++    if (((direct_vram_ssd_ && s_.keep_direct) || (keep_copies() && homes_.main > 0)) && s_.lend_segment && vmm::supported()) {
+         ext_.set_segment_bytes((int64_t) s_.lend_segment);
+         if (ext_.open_sized(sizes, n_layers_, n_expert_, err, copy_stream_)) return true;
+         ext_.set_segment_bytes(0);
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/core/expert_tier_lookup.cpp basalt-ds-1227/src/core/expert_tier_lookup.cpp
+--- basalt-ds-1226/src/core/expert_tier_lookup.cpp	2026-12-26 03:08:59.747809041 +0300
++++ basalt-ds-1227/src/core/expert_tier_lookup.cpp	2026-12-26 13:06:58.607698650 +0300
+@@ -318,7 +318,7 @@
+     if (!kept_direct_.empty()) {
+         const int32_t kept = kept_direct_[(size_t) layer * n_expert_ + e];
+         if (kept >= 0) r.dev = ext_.device_slot(kept);
+-        return r;
++        if (kept >= 0 || direct_vram_ssd_) return r;   // [ds-keep] a copies tier's other experts are where they always are
+     }
+     if (!peers_.empty()) r.peer = peer_blob(layer, e);
+     if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/core/expert_tier_plan.cpp basalt-ds-1227/src/core/expert_tier_plan.cpp
+--- basalt-ds-1226/src/core/expert_tier_plan.cpp	2026-12-26 02:18:59.339398466 +0300
++++ basalt-ds-1227/src/core/expert_tier_plan.cpp	2026-12-26 13:06:58.608063152 +0300
+@@ -962,6 +962,25 @@
+     ext_cap_ = any_tiered ? std::move(caps) : std::vector<uint64_t>{};
+     owner_.resize((size_t) slot_total(), -1);
+     busy_.resize((size_t) slot_total(), 0);
++    if (!direct_vram_ssd_ && !kept_direct_.empty()) {   // [ds-keep] the copies a prompt kept are still in their slots
++        const int64_t nb = base_slots();
++        int64_t back = 0;
++        for (int l = 0; l < n_layers_; ++l)
++            for (int e = 0; e < n_expert_; ++e) {
++                const size_t idx = (size_t) l * n_expert_ + (size_t) e;
++                const int32_t phys = kept_direct_[idx];
++                if (phys < 0 || phys / n != l || res_[idx] >= 0 || owner_[(size_t) (nb + phys)] >= 0) continue;
++                owner_[(size_t) (nb + phys)] = e;
++                res_[idx] = (int32_t) (nb + phys);
++                if ((size_t) l < recall_.size()) {
++                    std::vector<int32_t>& r = recall_[(size_t) l];
++                    r.erase(std::remove(r.begin(), r.end(), (int32_t) e), r.end());
++                }
++                ++back;
++            }
++        kept_direct_.clear();
++        basalt::log::info(s_.area.c_str(), "VRAM expert tier: %lld copies stayed on the card through the prompt", (long long) back);
++    }
+     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
+                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
+     if (direct_vram_ssd_) seed_direct_ext();
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/core/peer_experts_run.cpp basalt-ds-1227/src/core/peer_experts_run.cpp
+--- basalt-ds-1226/src/core/peer_experts_run.cpp	2026-12-26 02:59:45.363944102 +0300
++++ basalt-ds-1227/src/core/peer_experts_run.cpp	2026-12-26 13:08:29.525801890 +0300
+@@ -282,7 +282,7 @@
+ }
+ 
+ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
+-                      std::string& err, const float* sum_w, int64_t sum_row) {
++                      std::string& err, const float* sum_w, int64_t sum_row, int64_t xq_off) {
+     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
+     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
+     sum_armed_ = false;
+@@ -355,7 +355,13 @@
+         basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, plan_words, s);
+         tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
+     } else {
+-        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, plan_words, s, lead_fm_);
++        if (xq_off >= 0) {   // [ds-q8] the plan, then the main card's own q8_1 blocks: no 32-bit rows cross the link
++            basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, plan_words, s, lead_fm_);
++            basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, (const uint8_t*) x_map_ + xq_off, d_q8_,
++                                                     (int) (n_tok * (n_embd_ / 32) * 9), s, lead_fm_);
++        } else {
++            basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, plan_words, s, lead_fm_);
++        }
+         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+         const int64_t eff_groups = std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_));
+         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/models/deepseek41/ops_kernels_attn.cpp basalt-ds-1227/src/models/deepseek41/ops_kernels_attn.cpp
+--- basalt-ds-1226/src/models/deepseek41/ops_kernels_attn.cpp	2026-12-26 03:10:08.499902457 +0300
++++ basalt-ds-1227/src/models/deepseek41/ops_kernels_attn.cpp	2026-12-26 13:08:15.125581972 +0300
+@@ -294,7 +294,7 @@
+     d_join_ = sc_->d_join;
+     d_peer_join_ = sc_->d_peer_join;
+     DsModel::SharedTier& shared = m_.shared_tier(card_);
+-    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
++    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4 + (size_t) rows * (g_.n_embd / 32) * 36, kMapped) != cudaSuccess) ||
+         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) (routed + rows) * g_.n_embd * 4, kMapped) != cudaSuccess)) {
+         (void) cudaGetLastError();
+         err = "deepseek41: cannot allocate the pinned expert staging";
+@@ -347,6 +347,8 @@
+ void KernelOps::stage_rows(int T, const float* x, void* stream) {
+     if (ex_xq_ && !ex_xf32_) {
+         stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
++        // [ds-q8] the same blocks to the host, behind the rows, for a second card to read instead of the 32-bit rows
++        if (peer_q8()) copy_words(ex_xq_, (uint8_t*) d_x_host_ + xq_off(), T * (g_.n_embd / 32) * 9, stream);
+         return;
+     }
+     copy_rows(x, d_x_host_, T * g_.n_embd, stream);
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/models/deepseek41/ops_kernels_internal.hpp basalt-ds-1227/src/models/deepseek41/ops_kernels_internal.hpp
+--- basalt-ds-1226/src/models/deepseek41/ops_kernels_internal.hpp	2026-12-26 03:10:08.499545270 +0300
++++ basalt-ds-1227/src/models/deepseek41/ops_kernels_internal.hpp	2026-12-26 13:08:29.524902150 +0300
+@@ -301,6 +301,17 @@
+         }();
+         return on;
+     }
++    // [ds-q8] BASALT_PEER_Q8_ROWS=1: in decode the second card reads the main card's q8_1 activation blocks (36 bytes
++    // per 32 values) from mapped host memory instead of the 32-bit rows it would quantize itself: 3.5x fewer bytes down
++    // its link. The blocks sit behind the rows in the same buffer.
++    static bool peer_q8() {
++        static const bool on = [] {
++            const char* v = std::getenv("BASALT_PEER_Q8_ROWS");
++            return v && *v == '1';
++        }();
++        return on;
++    }
++    int64_t xq_off() const { return (int64_t) m_.batch_rows() * g_.n_embd * 4; }
+     void stage_weights(int T, const float* w, void* stream) override {
+         if (peer_sum() && w != nullptr) copy_words(w, d_ids_host_ + kLookupK, T * g_.n_used, stream);
+     }
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' basalt-ds-1226/src/models/deepseek41/ops_kernels_routed.cpp basalt-ds-1227/src/models/deepseek41/ops_kernels_routed.cpp
+--- basalt-ds-1226/src/models/deepseek41/ops_kernels_routed.cpp	2026-12-26 03:10:08.500817566 +0300
++++ basalt-ds-1227/src/models/deepseek41/ops_kernels_routed.cpp	2026-12-26 13:08:29.525270248 +0300
+@@ -38,7 +38,8 @@
+         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+         const bool psum = peer_sum() && !per_expert && !layer_is_exl3(el) && !peer->p2p_output();
+         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, psum ? (const float*) (h_ids_ + kLookupK) : nullptr,
+-                       psum ? (int64_t) m_.batch_rows() * K : -1))
++                       psum ? (int64_t) m_.batch_rows() * K : -1,
++                       peer_q8() && act_buf == ex_xq_ && ex_xq_ && !ex_xf32_ ? xq_off() : -1))
+             return false;
+         armed.peer = peer;
+     }
+@@ -400,7 +401,8 @@
+         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+         const bool psum = peer_sum() && !per_expert && !layer_is_exl3(el) && !peer->p2p_output();
+         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, psum ? (const float*) (h_ids_ + kLookupK) : nullptr,
+-                       psum ? (int64_t) m_.batch_rows() * K : -1))
++                       psum ? (int64_t) m_.batch_rows() * K : -1,
++                       peer_q8() && act_buf == ex_xq_ && ex_xq_ && !ex_xf32_ ? xq_off() : -1))
+             return false;
+         armed.peer = peer;
+     }

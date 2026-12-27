@@ -11,7 +11,8 @@
    "temperature": 1.0,
    "top-p": 1.0,
    "gpu-mode": "peer",
-   "ram-reserve-mib": 3200
+   "ram-reserve-mib": 3200,
+   "expert-profile-save": "/path/to/deepseek41-learned.prof"
   }
  ],
  "server": {

@@ -1,6 +1,6 @@
 --- a/include/basalt/core/expert_tier.hpp
 +++ b/include/basalt/core/expert_tier.hpp
-@@ -386,12 +386,12 @@
+@@ -392,12 +392,12 @@
      core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
      /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
      core::PeerExperts* peer_for(int layer) const {
@@ -15,7 +15,7 @@
      /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
      /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
      int home_card(int layer, int e) const;
-@@ -399,7 +399,7 @@
+@@ -405,7 +405,7 @@
      const core::policy::PeerSplit& peer_split() const { return split_; }
      /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
      const prefill::ShareRates* share_rates_for(int layer) const {
@@ -24,7 +24,7 @@
      }
      /// VRAM to keep free on the zero-based peer in peers().
      uint64_t peer_reserve_bytes(size_t peer) const { return (uint64_t) s_.peer_reserve_for(peer) << 20; }
-@@ -418,7 +418,7 @@
+@@ -425,7 +425,7 @@
      prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
      /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
      prefill::PeerShare* share_for(int layer) const {
@@ -33,7 +33,7 @@
      }
      /// Releases any temporary peer-side prompt reduction buffers across all second cards.
      void release_peer_reduce();
-@@ -714,23 +714,14 @@
+@@ -731,23 +731,14 @@
      core::policy::Homes homes_;
      std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
      int cover_ = 0;                         ///< experts per layer in the RAM tier
@@ -78,7 +78,7 @@
      // ---- the hooks a model writes (docs/architecture/multi-gpu.md, "Peer")
 --- a/src/core/expert_tier.cpp
 +++ b/src/core/expert_tier.cpp
-@@ -511,28 +511,47 @@
+@@ -514,28 +514,47 @@
          }
      }
      if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
@@ -139,7 +139,7 @@
      ram_home_.clear();
 --- a/src/core/expert_tier_lookup.cpp
 +++ b/src/core/expert_tier_lookup.cpp
-@@ -248,7 +248,7 @@
+@@ -269,7 +269,7 @@
  }
  
  int ExpertTier::home_card(int layer, int e) const {
@@ -148,12 +148,14 @@
      if (!split_.on()) {
          const int c = layer_card_[(size_t) layer];
          return peers_[(size_t) c]->has(layer, e) ? c : -1;
-@@ -588,7 +588,7 @@
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -852,7 +852,7 @@
  }
  
  bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 -    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
 +    if (homes_.peer == 0 || layer < peer_lo_ || spare_[(size_t) layer] < 0) return false;
-     const size_t base = (size_t) layer * n_expert_;
-     int32_t slot = -1;
      uint64_t oldest = ~0ull;
+     uint16_t best_looks = 0;
+     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);

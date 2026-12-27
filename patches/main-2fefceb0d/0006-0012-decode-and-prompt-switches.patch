@@ -1,0 +1,1418 @@
+--- a/data/flags.toml	2026-12-25 19:49:00.852952902 +0300
++++ b/data/flags.toml	2026-12-26 02:21:40.053610854 +0300
+@@ -344,10 +344,10 @@
+ gpu-stages.flag = {models = ["qwen4exp"], by_hand = true}
+ gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)\nand time them from OUTSIDE the capture.  The per-stage table on the\nreal graph that --stage-timing cannot give.  Prints and exits."
+ gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
+-expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp"], by_hand = true}
+-expert-profile-save.help = "--serve: save what the adaptive tier learned (the experts in\nVRAM, then the routing counted since the start) as a profile at P, on\nQUIT and every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only) between requests; a start with P already there\nplaces that profile instead of the engine's; it is the format of\ndata/profiles"
+-expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it."}
+-expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp"]}
++expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp", "deepseek41"], by_hand = true}
++expert-profile-save.help = "--serve: save learned expert placement to P on QUIT and between\nrequests every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only). The next start reads P. Qwen4 ranks resident\nexperts first; DeepSeek ranks by decode lookups within each layer\nand expert size, with --expert-profile taking precedence at start."
++expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B, Flash-Next and DeepSeek-V4.1. Save learned placement on exit and between requests for the next start. Qwen4 ranks resident experts first. DeepSeek counts decode lookups and reorders only experts of equal size in the same layer. On DeepSeek an explicit `--expert-profile` takes precedence over the saved file at startup. Use a separate path per engine and pack."}
++expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp", "deepseek41"]}
+ expert-profile-save-every.help_in = "expert-profile-save"
+ expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only."}
+ expert-cache.flag = {value = "N|auto", type = "custom", default = 0}
+--- a/docs/configuration/basalt_config.schema.json	2026-12-25 19:49:00.869333442 +0300
++++ b/docs/configuration/basalt_config.schema.json	2026-12-26 02:21:40.053610854 +0300
+@@ -235,7 +235,7 @@
+     "ppl-base": {"type": ["string", "number"], "description": "Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows."},
+     "ppl-out": {"type": ["string", "number"], "description": "Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows."},
+     "gpu-stages": {"type": "boolean", "description": "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."},
+-    "expert-profile-save": {"type": ["string", "number"], "description": "Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it."},
++    "expert-profile-save": {"type": ["string", "number"], "description": "Qwen4-35B-A3B, Flash-Next and DeepSeek-V4.1. Save learned placement on exit and between requests for the next start. Qwen4 ranks resident experts first. DeepSeek counts decode lookups and reorders only experts of equal size in the same layer. On DeepSeek an explicit `--expert-profile` takes precedence over the saved file at startup. Use a separate path per engine and pack."},
+     "expert-profile-save-every": {"type": ["string", "number"], "description": "Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only."},
+     "expert-cache": {"type": ["string", "number"], "description": "Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed."},
+     "vram-reserve-mib": {"type": ["string", "number"], "description": "VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it."},
+--- a/docs/configuration/index.md	2026-12-25 19:49:00.869333442 +0300
++++ b/docs/configuration/index.md	2026-12-26 02:21:40.054720683 +0300
+@@ -190,7 +190,7 @@
+ | `mmap-experts` | entry or engine | switch | off | Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano. Use a file mapping instead of the RAM copy (Mistral 5 keeps VRAM homes pinned and backs off-card experts via mmap). The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
+ | `shared-expert-arena` | entry or engine | file path | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). The first engine fills it. Later engines reuse it while the source file is unchanged. After replacing or modifying the pack, use a new arena file. |
+ | `expert-profile` | entry or engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
+-| `expert-profile-save` | entry or engine | file | off | Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it. |
++| `expert-profile-save` | entry or engine | file | off | Qwen4-35B-A3B, Flash-Next and DeepSeek-V4.1. Save learned placement on exit and between requests for the next start. Qwen4 ranks resident experts first. DeepSeek counts decode lookups and reorders only experts of equal size in the same layer. On DeepSeek an explicit `--expert-profile` takes precedence over the saved file at startup. Use a separate path per engine and pack. |
+ | `expert-profile-save-every` | entry or engine | minutes | 10 (`0` = on exit only) | Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only. |
+ | `resident-cpu-experts` | entry or engine | switch | off (implied by `resident-experts`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
+ | `vram-elastic` | entry or engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
+--- a/include/basalt/core/expert_cache.hpp	2026-12-25 19:49:00.874225964 +0300
++++ b/include/basalt/core/expert_cache.hpp	2026-12-26 02:21:40.063397367 +0300
+@@ -97,10 +97,13 @@
+     return true;
+ }
+ 
++/// Check both output names at load and again at each save, before opening the temporary file.
++bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err);
++
+ /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
+ /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
+ /// next start) never sees half a file.  False with `err` when it could not be written.
+-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
++bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
+                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
+ 
+ class ExpertSource;
+--- a/include/basalt/core/expert_tier.hpp	2026-12-25 20:45:56.966979443 +0300
++++ b/include/basalt/core/expert_tier.hpp	2026-12-26 02:21:40.054720683 +0300
+@@ -103,6 +103,7 @@
+     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
+     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
+     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
++    bool learn_profile = false;    ///< count lookups independently of the map and victim policy
+     /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
+     /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
+     /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
+@@ -495,6 +496,8 @@
+     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
+     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
+     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
++    /// Append the learned order of this tier's slice of the model, with global layer numbers.
++    void append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
+ 
+ private:
+     bool plan_ext(std::string& err);
+@@ -678,6 +681,7 @@
+     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
+     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
+     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
++    std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
+     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
+     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
+     struct BulkPending {
+@@ -852,6 +856,7 @@
+ 
+     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
+     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
++    int64_t half_[2][6] = {};   ///< [layer >= hot_layers_][main card, second card, bus copy, CPU, file, file computed from the page cache]: the report's split by layer half
+ };
+ 
+ // (inline: the models that do not link the tier's other code call it too)
+--- a/include/basalt/core/peer_experts.hpp	2026-12-25 19:49:00.875953374 +0300
++++ b/include/basalt/core/peer_experts.hpp	2026-12-26 02:59:26.816222047 +0300
+@@ -99,8 +99,13 @@
+     bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
+     bool p2p_output() const { return p2p_rows_ != nullptr; }
+     bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
++    /// `sum_w` and `sum_row` (BASALT_PEER_SUM_ROWS): the router's weights [n_tok][k] in host memory, read when the plan is
++    /// raised, and the row of open_plain's rows where the share's weighted sum per token goes, n_tok rows from there, in place
++    /// of one row per entry. The caller adds those rows to its own sum and reads no entry row of this card.
+     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
+-             std::string& err);
++             std::string& err, const float* sum_w = nullptr, int64_t sum_row = -1);
++    /// The share raised last put its rows into the per-token sum (and planned at least one row).
++    bool summed() const { return sum_armed_ && sum_rows_ > 0; }
+     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
+     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
+     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
+@@ -293,6 +298,9 @@
+     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
+     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
+     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
++    const float* sum_w_ = nullptr;                    ///< the armed share's router weights in host memory (sum mode)
++    bool sum_armed_ = false, sum_warm_ = false;       ///< the armed share sums per token; the sum kernel ran once
++    int sum_rows_ = 0;                                ///< rows the last raise planned in sum mode
+     float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
+     uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
+     int p2p_device_ = -1;
+--- a/include/basalt/core/profile_learning.hpp	1970-01-01 03:00:00.000000000 +0300
++++ b/include/basalt/core/profile_learning.hpp	2026-12-26 02:21:40.054792527 +0300
+@@ -0,0 +1,35 @@
++// include/basalt/core/profile_learning.hpp - learning an expert order between requests.
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <vector>
++
++namespace basalt::core {
++
++inline bool profile_save_due(bool enabled, double interval_min,
++                             std::chrono::steady_clock::time_point saved_at,
++                             std::chrono::steady_clock::time_point now) {
++    if (!enabled || interval_min <= 0.0) return false;
++    return now - saved_at >= std::chrono::duration<double, std::ratio<60>>(interval_min);
++}
++
++// Reorder a layer's startup ranking without changing the bytes of any prefix. In a mixed-rate pack
++// a large expert moving ahead of a smaller one could otherwise change the number of slots that fit.
++template<class Bytes>
++void rank_by_lookups(std::vector<int32_t>& order, const uint64_t* counts, Bytes bytes) {
++    std::map<uint64_t, std::vector<size_t>> by_size;
++    for (size_t i = 0; i < order.size(); ++i) by_size[bytes(order[i])].push_back(i);
++    for (const auto& entry : by_size) {
++        const auto& positions = entry.second;
++        std::vector<int32_t> experts;
++        for (size_t i : positions) experts.push_back(order[i]);
++        std::stable_sort(experts.begin(), experts.end(), [counts](int32_t a, int32_t b) { return counts[a] > counts[b]; });
++        for (size_t i = 0; i < positions.size(); ++i) order[positions[i]] = experts[i];
++    }
++}
++
++}  // namespace basalt::core
+--- a/include/basalt/kernels/elementwise.hpp	2026-12-25 20:45:56.966979443 +0300
++++ b/include/basalt/kernels/elementwise.hpp	2026-12-26 02:59:26.814943640 +0300
+@@ -115,6 +115,11 @@
+ /// `count` (device), only r < *count: n is then the most there can be.
+ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
+                       const int32_t* count = nullptr);
++/// multi-GPU: dst[t * width ..] = sum over r < *count with tok[r] == t of w[r] * src[r * width ..], for t < n_tok (float4;
++/// dst may be mapped host memory). A token with no row gets +0.0; with *count == 0 nothing is written. One row per token
++/// crosses the link in place of one per routed entry.
++void sum_rows_by_token_f32(const float* src, float* dst, const int32_t* tok, const float* w, const int32_t* count, int64_t n_tok,
++                           int64_t width, void* stream);
+ /// When `*val_ptr != 0` (device word), flushes prior writes to system scope and writes `*val_ptr` to `*dst` with
+ /// system-scope release ordering so another GPU's `wait_word(dst, ...)` observes every prior scatter without a host
+ /// round-trip.  When `*val_ptr == 0`, leaves `*dst` untouched.
+--- a/include/basalt/model/adapter.hpp	2026-12-25 19:49:00.878953436 +0300
++++ b/include/basalt/model/adapter.hpp	2026-12-26 02:21:40.054792527 +0300
+@@ -104,6 +104,8 @@
+     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
+     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
++    std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
++    double expert_profile_save_min = 0;
+     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
+     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
+     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
+@@ -329,6 +331,8 @@
+     virtual Result prepare() { return {}; }
+     /// Called once on the first session when a request finishes with no slot still decoding.
+     virtual void between_requests() {}
++    /// Once on clean serving shutdown, after any split work has drained.
++    virtual void end_serving() {}
+     /// The prompt is read: workspaces a part kept with `more` go back.
+     virtual void end_prompt() {}
+     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
+--- a/include/basalt/model/flag_table.inc	2026-12-25 19:49:00.879181337 +0300
++++ b/include/basalt/model/flag_table.inc	2026-12-26 02:21:40.141694448 +0300
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 77018434204580403143ba7ec3b5a218f751e083d134b95ddc708a2fae3b8d50
++// table sha256 e013731b9158dce26c2c0e63b6b215f6108a8056bd637ec224856e77c625bd66
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -61,8 +61,8 @@
+ BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+-BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+-BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x3, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x3, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
+--- a/include/basalt/models/qwen4exp/options.hpp	2026-12-25 19:49:00.881953497 +0300
++++ b/include/basalt/models/qwen4exp/options.hpp	2026-12-26 02:21:40.054792527 +0300
+@@ -56,11 +56,6 @@
+     bool peer_exclusive = false;
+     /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
+     bool no_prompt_split = false;
+-    /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
+-    /// then the routing counted since the start; the format of data/profiles); on QUIT and every
+-    /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
+-    std::string expert_profile_save;
+-    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
+     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
+     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
+     bool gpu_stages = false;
+--- a/include/basalt/program/options.hpp	2026-12-25 19:49:00.883254881 +0300
++++ b/include/basalt/program/options.hpp	2026-12-26 02:21:40.054792527 +0300
+@@ -80,6 +80,9 @@
+     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
+     /// frequency instead of by first use.
+     std::string expert_profile;
++    /// Where to save learned expert placement between requests and at server shutdown.
++    std::string expert_profile_save;
++    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
+     /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
+     /// takes its own default (models/vram_reserve.hpp).
+     int vram_reserve_mib = model::flag_default::vram_reserve_mib;
+--- a/serve/frontend.py	2026-12-25 19:49:00.884953559 +0300
++++ b/serve/frontend.py	2026-12-26 03:33:42.406762047 +0300
+@@ -695,11 +695,62 @@
+     return {**call, "function": {"name": name, "arguments": args}}
+ 
+ 
++# A tool call id names the response that issued it (DeepseekParser): "call_<16 hex>_<n>".
++_STEP_ID = re.compile(r"call_([0-9a-f]{16})_\d+\Z")
++
++
++def _split_tool_steps(messages: list[dict]) -> list[dict]:
++    """Some clients keep one assistant message per user turn and send every tool call of the turn in it, followed
++    by all the results.  The model wrote them step by step (calls, results, calls, results); the merged form moves
++    each new call in front of the earlier results, so every request of the turn differs from the last one right
++    after the user's message and the conversation is read again from there.  The ids say which response issued
++    which calls, so the steps are put back: one assistant message per response, each followed by its results.
++    Text sent with the calls stays with the first step while the turn is running and becomes the closing
++    assistant message once it went on; reasoning goes with the last step.  Anything unexpected (ids of another
++    server, a response's calls not adjacent, a result of an unknown call) leaves the message as it was sent."""
++    out, i = [], 0
++    while i < len(messages):
++        m = messages[i]
++        i += 1
++        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
++        if not isinstance(calls, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
++            out.append(m)                               # an id that is no string: left for the checks further on
++            continue
++        steps = []                                      # [marker, calls]: the calls of one response, in order
++        for c in calls:
++            found = _STEP_ID.match(c["id"]) if isinstance(c.get("id"), str) else None
++            mark = found.group(1) if found else None
++            if steps and steps[-1][0] == mark:
++                steps[-1][1].append(c)
++            else:
++                steps.append([mark, [c]])
++        j = i
++        while j < len(messages) and messages[j].get("role") == "tool":
++            j += 1
++        owner = {c.get("id"): n for n, (_, cs) in enumerate(steps) for c in cs}
++        if len(steps) < 2 or len({mark for mark, _ in steps}) != len(steps) or len(owner) != len(calls) or \
++                any(not isinstance(r.get("tool_call_id"), str) or r["tool_call_id"] not in owner for r in messages[i:j]):
++            out.append(m)
++            continue
++        went_on = j < len(messages)
++        for n, (_, cs) in enumerate(steps):
++            step = {"role": "assistant", "content": m.get("content") if n == 0 and not went_on else None,
++                    "tool_calls": cs}
++            if n == len(steps) - 1 and m.get("reasoning_content"):
++                step["reasoning_content"] = m["reasoning_content"]
++            out.append(step)
++            out.extend(r for r in messages[i:j] if owner[r.get("tool_call_id")] == n)
++        if went_on and m.get("content"):
++            out.append({"role": "assistant", "content": m["content"]})
++        i = j
++    return out
++
++
+ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+     """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
+     a system turn after the first message (place_late_system)."""
+     messages = []
+-    for m in _object_list(req.get("messages"), "messages"):
++    for m in _split_tool_steps(_object_list(req.get("messages"), "messages")):
+         role = m.get("role")
+         if not isinstance(role, str) or not role:
+             raise ValueError("each message must have a string role")
+--- a/serve/models/deepseek41.py	2026-12-25 19:49:00.885960499 +0300
++++ b/serve/models/deepseek41.py	2026-12-26 02:21:06.625678042 +0300
+@@ -7,6 +7,7 @@
+ """
+ from __future__ import annotations
+ 
++import uuid
+ import json
+ import re
+ from json.encoder import encode_basestring as _encode_str
+@@ -91,6 +92,9 @@
+         self.pname, self.pstring = "", True
+         self._pvalue_parts: list[str] = []
+         self.block_called = False
++        # every call of one response carries the response's marker: "call_<16 hex>_<n>". A client that merges a turn's
++        # steps into one assistant message can then be read back in the order they were written (_split_tool_steps)
++        self.step, self.ncalls = uuid.uuid4().hex[:16], 0
+ 
+     @property
+     def pvalue(self) -> str:
+@@ -260,7 +264,8 @@
+                     return False
+             m = INVOKE_HEAD.match(s)
+             if m:
+-                self.call = ToolCall(name=m.group(1), arguments={})
++                self.ncalls += 1
++                self.call = ToolCall(name=m.group(1), arguments={}, id=f"call_{self.step}_{self.ncalls}")
+                 self.args, self.first, self.sub, self.block_called = {}, True, "invoke", True
+                 self.buf = s[m.end():]
+                 if self.stream_tools:
+--- a/serve/tests/test_tool_steps.py	1970-01-01 03:00:00.000000000 +0300
++++ b/serve/tests/test_tool_steps.py	2026-12-26 02:21:22.856265696 +0300
+@@ -0,0 +1,66 @@
++"""A client that keeps one assistant message per user turn sends every tool call of the turn in that message, followed
++by all the results. The model wrote them step by step (calls, results, calls, results); the merged form moves each new
++call in front of the earlier results, so the prompt stops continuing what the engine holds and the chat is read again.
++DeepSeek's call ids carry the response that issued them; openai_to_messages puts the steps back."""
++import re
++import unittest
++
++from serve.frontend import openai_to_messages
++from serve.models.deepseek41 import DeepseekParser
++
++
++def call(cid, name="search", **args):
++    return {"id": cid, "type": "function", "function": {"name": name, "arguments": args or {"q": cid}}}
++
++
++def result(cid, text):
++    return {"role": "tool", "tool_call_id": cid, "content": text}
++
++
++A0, A1, B0, C0 = "call_aaaaaaaaaaaaaaaa_1", "call_aaaaaaaaaaaaaaaa_2", "call_bbbbbbbbbbbbbbbb_1", "call_cccccccccccccccc_1"
++USER = {"role": "user", "content": "compare these"}
++
++
++def roles(messages):
++    return [(m["role"], len(m.get("tool_calls") or [])) for m in messages]
++
++
++def convert(messages):
++    return openai_to_messages({"messages": messages})[0]
++
++
++class Steps(unittest.TestCase):
++    def test_parser_ids_name_the_response(self):
++        a, b = DeepseekParser(tools=[{"name": "x"}]), DeepseekParser(tools=[{"name": "x"}])
++        self.assertRegex(a.step, r"\A[0-9a-f]{16}\Z")
++        self.assertNotEqual(a.step, b.step)
++
++    def test_merged_turn_is_split_by_response(self):
++        merged = [USER, {"role": "assistant", "content": None, "tool_calls": [call(A0), call(A1), call(B0)]},
++                  result(A0, "r0"), result(A1, "r1"), result(B0, "r2")]
++        self.assertEqual(roles(convert(merged)), [("user", 0), ("assistant", 2), ("tool", 0), ("tool", 0), ("assistant", 1), ("tool", 0)])
++
++    def test_stepwise_history_is_untouched(self):
++        steps = [USER, {"role": "assistant", "content": None, "tool_calls": [call(A0)]}, result(A0, "r0"),
++                 {"role": "assistant", "content": None, "tool_calls": [call(B0)]}, result(B0, "r1")]
++        self.assertEqual(roles(convert(steps)), [("user", 0), ("assistant", 1), ("tool", 0), ("assistant", 1), ("tool", 0)])
++
++    def test_foreign_ids_are_left_alone(self):
++        merged = [USER, {"role": "assistant", "content": None, "tool_calls": [call("call_abc"), call("toolu_1")]},
++                  result("call_abc", "r0"), result("toolu_1", "r1")]
++        self.assertEqual(roles(convert(merged)), [("user", 0), ("assistant", 2), ("tool", 0), ("tool", 0)])
++
++    def test_closing_text_follows_the_last_step(self):
++        merged = [USER, {"role": "assistant", "content": "done", "tool_calls": [call(A0), call(B0)]},
++                  result(A0, "r0"), result(B0, "r1"), {"role": "user", "content": "thanks"}]
++        out = convert(merged)
++        self.assertEqual(roles(out), [("user", 0), ("assistant", 1), ("tool", 0), ("assistant", 1), ("tool", 0), ("assistant", 0), ("user", 0)])
++
++    def test_result_of_an_unknown_call_leaves_the_message(self):
++        merged = [USER, {"role": "assistant", "content": None, "tool_calls": [call(A0), call(B0)]},
++                  result(A0, "r0"), result(C0, "r1")]
++        self.assertEqual(roles(convert(merged))[1], ("assistant", 2))
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/src/core/expert_cache.cpp	2026-12-25 19:49:00.896953805 +0300
++++ b/src/core/expert_cache.cpp	2026-12-26 02:21:40.063397367 +0300
+@@ -122,7 +122,28 @@
+     return ranked;
+ }
+ 
+-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
++bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err) {
++    namespace fs = std::filesystem;
++    std::error_code ec;
++    if (!fs::exists(model, ec)) {
++        err = "--expert-profile-save cannot verify model file " + model;
++        return false;
++    }
++    for (const auto& output : {path, path + ".tmp"}) {
++        if (!fs::exists(output, ec) && !ec) continue;
++        if (!ec && fs::equivalent(output, model, ec)) {
++            err = "--expert-profile-save must not overwrite the model";
++            return false;
++        }
++        if (ec) {
++            err = "--expert-profile-save cannot verify " + output + ": " + ec.message();
++            return false;
++        }
++    }
++    return true;
++}
++
++bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
+                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
+     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
+         err = "write_expert_profile: the model's layout does not fit the format";
+@@ -148,6 +169,7 @@
+     }
+     const uint32_t hdr[5] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, (uint32_t) ranked.size(),
+                              (uint32_t) ranked.size()};
++    if (!check_profile_save_path(path, model, err)) return false;
+     const std::string tmp = path + ".tmp";
+     std::FILE* f = std::fopen(tmp.c_str(), "wb");
+     if (f == nullptr) {
+--- a/src/core/expert_tier.cpp	2026-12-25 20:45:56.966979443 +0300
++++ b/src/core/expert_tier.cpp	2026-12-26 02:21:40.054792527 +0300
+@@ -611,6 +611,7 @@
+     res_.assign((size_t) n_layers_ * n_expert_, -1);
+     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
+     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
++    if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
+     owner_.assign((size_t) base_slots(), -1);
+     busy_.assign((size_t) base_slots(), 0);
+     int lo_prio = 0, hi_prio = 0;
+--- a/src/core/expert_tier_lookup.cpp	2026-12-25 20:45:56.967085441 +0300
++++ b/src/core/expert_tier_lookup.cpp	2026-12-26 03:08:59.747809041 +0300
+@@ -6,6 +6,11 @@
+ #include "basalt/log.hpp"
+ #include "expert_tier_internal.hpp"
+ 
++#include <cstdlib>
++#if defined(__linux__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
+@@ -17,6 +22,34 @@
+ 
+ namespace basalt::core {
+ 
++namespace {
++bool file_cached_on() {
++    static const bool on = [] {
++        const char* v = std::getenv("BASALT_TIER_FILE_CACHED");
++        return v && *v == '1';
++    }();
++    return on;
++}
++// every page of [p, p + n) is resident in the page cache
++bool blob_in_page_cache(const uint8_t* p, size_t n) {
++#if defined(__linux__)
++    if (p == nullptr || n == 0) return false;
++    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
++    const uintptr_t a = (uintptr_t) p & ~(page - 1), b = ((uintptr_t) p + n + page - 1) & ~(page - 1);
++    static thread_local std::vector<unsigned char> seen;
++    seen.resize((b - a) / page);
++    if (mincore((void*) a, b - a, seen.data()) != 0) return false;
++    for (unsigned char c : seen)
++        if (!(c & 1)) return false;
++    return true;
++#else
++    (void) p;
++    (void) n;
++    return false;
++#endif
++}
++}  // namespace
++
+ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
+     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
+     if (r >= 0) return ram_ptr(layer, e);
+@@ -167,12 +200,13 @@
+             continue;
+         }
+         if (e < 0 || e >= n_expert_) {
+-            err = s_.name + ": router returned a bad expert id";
++            err = s_.name + ": router returned a bad expert id (" + std::to_string(e) + " at entry " + std::to_string(i) + " of layer " + std::to_string(layer) + ")";
+             return false;
+         }
+         const size_t idx = (size_t) layer * n_expert_ + e;
+         stamp_[idx] = now;
+         map_.note(layer, e);
++        if (!profile_looks_.empty()) ++profile_looks_[idx];
+         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+         const int32_t s = res_[idx];
+         lk.peer[i] = nullptr;
+@@ -180,20 +214,28 @@
+             lk.dev[i] = slot_ptr(s);
+             lk.host[i] = nullptr;
+             ++hits_;
++            ++half_[layer >= hot_layers_][0];
+             ++n_main_hits;
+         } else if (!peers_.empty() && (lk.peer[i] = peer_blob(layer, e))) {
+             lk.dev[i] = nullptr;
+             lk.host[i] = nullptr;
+             ++peer_hits_;
++            ++half_[layer >= hot_layers_][1];
+             ++n_peer_hits;
+         } else {
+             lk.dev[i] = nullptr;
+             lk.host[i] = blob_of(layer, e);
+             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
+                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+-            ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
++            if (core::policy::file_lookup(pinned(layer, e), lk.reading[i])) {
++                ++file_hits_;
++                ++half_[layer >= hot_layers_][4];
++            } else {
++                ++ram_hits_;
++            }
+             last_miss_[idx] = token_ + 1;
+             ++cpu_;
++            ++half_[layer >= hot_layers_][3];
+         }
+     }
+     if (!ema_main_.empty()) {
+@@ -489,6 +531,12 @@
+             }
+             continue;
+         }
++        // BASALT_TIER_FILE_CACHED=1: a file expert whose bytes the page cache already holds (a prompt just read them) is
++        // computed from the mapped pack as it is, with no unbuffered read and no RAM place taken. Same bytes, same kernel.
++        if (file_cached_on() && blob_in_page_cache(file_.data() + blob_off_at(layer, e), blob_bytes_at(layer, e))) {
++            ++half_[layer >= hot_layers_][5];
++            continue;
++        }
+         int32_t slot;
+         if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+             slot = vacant_ram_[(size_t) layer].back();
+@@ -934,6 +982,8 @@
+         lk.fetched[i] = true;
+         --cpu_;
+         ++fetched_;
++        --half_[layer >= hot_layers_][3];
++        ++half_[layer >= hot_layers_][2];
+     }
+     fetch_scratch_used_ = scratch_off > 0;
+     if (started) {
+--- a/src/core/expert_tier_ram.cpp	2026-12-25 20:45:56.967105969 +0300
++++ b/src/core/expert_tier_ram.cpp	2026-12-26 02:21:40.054909732 +0300
+@@ -1,6 +1,7 @@
+ // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
+ // the seeding of the base slots.
+ #include "basalt/core/expert_tier.hpp"
++#include "basalt/core/profile_learning.hpp"
+ 
+ #include "basalt/core/device.hpp"
+ #include "basalt/core/loader.hpp"
+@@ -663,6 +664,16 @@
+     return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
+ }
+ 
++void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const {
++    if (profile_looks_.empty()) return;
++    std::vector<int32_t> order((size_t) n_expert_);
++    for (int l = 0; l < n_layers_; ++l) {
++        for (int r = 0; r < n_expert_; ++r) order[(size_t) r] = ranked(l, r);
++        rank_by_lookups(order, profile_looks_.data() + (size_t) l * n_expert_, [this, l](int e) { return blob_bytes_at(l, e); });
++        for (int e : order) pairs.emplace_back(s_.profile_layer_lo + l, e);
++    }
++}
++
+ // The routing order from the profile file: per layer, the order its pairs come in.  A tier that owns a SLICE of the
+ // model's layers (ExpertTierSpec::profile_*, a gpu-mode split card) reads the full profile and keeps the ranking of
+ // its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
+--- a/src/core/peer_experts_run.cpp	2026-12-25 19:49:00.897953826 +0300
++++ b/src/core/peer_experts_run.cpp	2026-12-26 02:59:45.363944102 +0300
+@@ -88,6 +88,7 @@
+                 m.dst[rows] = rows;
+                 m.tok[rows] = (int32_t) (j / k);
+                 m.out_row[rows] = (int32_t) j;
++                if (sum_armed_) std::memcpy(&m.vec_off[rows], &sum_w_[j], sizeof(float));   // the entry's router weight beside the plan
+                 row_of_.push_back((int32_t) j);
+                 ++rows;
+             }
+@@ -281,9 +282,11 @@
+ }
+ 
+ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
+-                      std::string& err) {
++                      std::string& err, const float* sum_w, int64_t sum_row) {
+     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
+     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
++    sum_armed_ = false;
++    sum_rows_ = 0;
+     scratch_used_ = 0;
+     scratch_off_ = 0;
+     fetched_groups_ = fetched_rows_ = 0;
+@@ -312,6 +315,17 @@
+     }
+     armed_stq_ = false;
+     const Meta dm(d_meta_, cap);
++    // sum mode: the weights travel with the plan (the STQ offsets' words, unused here), the rows stay on the card
++    sum_armed_ = sum_w != nullptr && sum_row >= 0 && rows_map_ != nullptr && p2p_rows_ == nullptr;
++    sum_w_ = sum_armed_ ? sum_w : nullptr;
++    sum_rows_ = 0;
++    const int plan_words = dm.base_words + (sum_armed_ ? (int) cap : 0);
++    float* const sum_dst = sum_armed_ ? rows_map_ + (size_t) sum_row * (size_t) n_embd_ : nullptr;
++    if (sum_armed_ && !sum_warm_) {   // as the layouts below: the kernel's module loads before anything waits on the word
++        basalt::kernels::sum_rows_by_token_f32(d_out_, sum_dst, dm.tok, (const float*) dm.vec_off, (const int32_t*) (go_map_ + 8), 1,
++                                               n_embd_, s);
++        sum_warm_ = true;
++    }
+     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
+     // layout's kernels first run once over an empty plan (mapped words left 0)
+     if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); })) {
+@@ -338,18 +352,21 @@
+     basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+     if (tile_layer(L)) {
+         basalt::kernels::PdlScope peer_plain(false);
+-        basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, dm.base_words, s);
++        basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, plan_words, s);
+         tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
+     } else {
+-        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
++        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, plan_words, s, lead_fm_);
+         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+         const int64_t eff_groups = std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_));
+         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
+                                                d_out_, s, std::min(cap, std::max<int64_t>(1, eff_groups)));
+         basalt::kernels::native_grouped_set_dependents(dep_prev);
+     }
+-    basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
+-                                      dm.count + 1);
++    if (sum_armed_)
++        basalt::kernels::sum_rows_by_token_f32(d_out_, sum_dst, dm.tok, (const float*) dm.vec_off, dm.count + 1, n_tok, n_embd_, s);
++    else
++        basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
++                                          dm.count + 1);
+     if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
+         basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+     }
+@@ -365,6 +382,11 @@
+     int groups = 0, rows = 0;
+     const int64_t cap = armed_tok_ * armed_k_;
+     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
++    if (sum_armed_) sum_rows_ = rows;
++    if (ok && sum_armed_ && scratch_used_ > 0) {
++        err = "peer experts: BASALT_PEER_SUM_ROWS does not cover experts fetched to the second card";
++        ok = false;
++    }
+     if (ok && scratch_used_ > 0) ok = plan_fetched(ids, cap, kind, err);
+     if (ok && p2p_join_ != nullptr && signal_val != 0u) {
+         const Meta hm(h_meta_, cap);
+--- a/src/core/tier_reports.cpp	2026-12-25 19:49:00.897953826 +0300
++++ b/src/core/tier_reports.cpp	2026-12-26 02:20:38.287596466 +0300
+@@ -77,6 +77,17 @@
+                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
+                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
+                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
++    if (hot_layers_ > 0)
++        for (int h = 0; h < 2; ++h) {
++            const int64_t* c = half_[h];
++            const double m = (double) (c[0] + c[1] + c[2] + c[3]);
++            if (m <= 0) continue;
++            basalt::log::info(s_.area.c_str(), "TIER %s: tier split, layers %d-%d: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.2f%%, from the page cache %.2f%%)", tag,
++                              h ? hot_layers_ : 0, h ? n_layers_ - 1 : hot_layers_ - 1, (long long) m, 100.0 * (double) c[0] / m, 100.0 * (double) c[1] / m,
++                              100.0 * (double) c[2] / m, 100.0 * (double) c[3] / m, 100.0 * (double) c[4] / m, 100.0 * (double) c[5] / m);
++        }
++    if (const core::PeerExperts* pe = peer(); pe && pe->ms_wait > 0)
++        basalt::log::info(s_.area.c_str(), "TIER %s: tier split, the host waited %.1f ms for the second card after the CPU's share", tag, pe->ms_wait);
+     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
+         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
+         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
+--- a/src/kernels/cpu/pool.cpp	2026-12-25 19:49:00.899953867 +0300
++++ b/src/kernels/cpu/pool.cpp	2026-12-26 02:20:12.737196838 +0300
+@@ -638,7 +638,14 @@
+     const int threads = active_.load(std::memory_order_relaxed) + 1;
+     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
+     // chunks and E-core stragglers do not stall the per-layer barrier.
+-    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
++    // BASALT_POOL_TASKS=N: row-range tasks per thread on the AVX2 path (default kTasksPerThreadAvx2). On a hybrid CPU a
++    // batch ends when the slowest E-core finishes its last task; smaller tasks shorten that tail. Outputs do not depend on it.
++    static const int env_tpt = [] {
++        const char* v = std::getenv("BASALT_POOL_TASKS");
++        const int n = v ? std::atoi(v) : 0;
++        return n >= 1 && n <= 64 ? n : 0;
++    }();
++    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : (env_tpt ? env_tpt : kTasksPerThreadAvx2));
+     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
+     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
+     // The share of tasks follows the share of bytes of the two projections.
+--- a/src/kernels/cuda/elementwise.cu	2026-12-25 20:45:56.967105969 +0300
++++ b/src/kernels/cuda/elementwise.cu	2026-12-26 02:59:26.815611427 +0300
+@@ -312,6 +312,39 @@
+                                                                          count);
+     check_launch("scatter_rows_f32");
+ }
++namespace {
++__global__ void sum_rows_by_token_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ tok,
++                                         const float* __restrict__ w, const int32_t* __restrict__ count, int64_t w4) {
++    const int32_t n = *count;
++    if (n <= 0) return;
++    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (c >= w4) return;
++    const int32_t t = (int32_t) blockIdx.y;
++    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
++    for (int32_t r = 0; r < n; ++r) {
++        if (tok[r] != t) continue;
++        const float4 v = src[(int64_t) r * w4 + c];
++        const float s = w[r];
++        a.x += s * v.x;
++        a.y += s * v.y;
++        a.z += s * v.z;
++        a.w += s * v.w;
++    }
++    dst[(int64_t) t * w4 + c] = a;
++}
++}  // namespace
++void sum_rows_by_token_f32(const float* src, float* dst, const int32_t* tok, const float* w, const int32_t* count, int64_t n_tok,
++                           int64_t width, void* stream) {
++    if (n_tok <= 0) return;
++    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
++        basalt::log::error("basalt", "sum_rows_by_token_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
++        std::exit(1);
++    }
++    const int64_t w4 = width / 4;
++    sum_rows_by_token_kernel<<<dim3((unsigned) ((w4 + 127) / 128), (unsigned) n_tok), 128, 0, (cudaStream_t) stream>>>(
++        (const float4*) src, (float4*) dst, tok, w, count, w4);
++    check_launch("sum_rows_by_token_f32");
++}
+ void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
+     if (dst == nullptr || val_ptr == nullptr) return;
+     if (((uintptr_t) dst & 3) != 0 || ((uintptr_t) val_ptr & 3) != 0) {
+--- a/src/models/deepseek41/layer_ops.hpp	2026-12-25 19:49:00.906954010 +0300
++++ b/src/models/deepseek41/layer_ops.hpp	2026-12-26 02:59:26.818866225 +0300
+@@ -152,6 +152,9 @@
+     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
+     /// the rows too.
+     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
++    /// Before stage_ids of the same rows: the router's weights [n_tokens][k] to pinned host memory, for a second card that
++    /// sums its rows per token (BASALT_PEER_SUM_ROWS). Nothing otherwise.
++    virtual void stage_weights(int, const float*, void*) {}
+     /// The shared expert over the rows of a window.
+     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
+--- a/src/models/deepseek41/model.cpp	2026-12-25 20:45:56.967105969 +0300
++++ b/src/models/deepseek41/model.cpp	2026-12-26 02:21:40.054909732 +0300
+@@ -305,6 +305,7 @@
+     s.pool_affinity_given = tiers_.pool_affinity_given;
+     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
+     s.expert_profile = tiers_.expert_profile;
++    s.learn_profile = !tiers_.expert_profile_save.empty();
+     if (cards() > 1) {
+         s.profile_layers = g.n_layers;
+         s.profile_layer_lo = lo;
+--- a/src/models/deepseek41/ops.cu	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/ops.cu	2026-12-26 02:59:26.825299926 +0300
+@@ -32,7 +32,7 @@
+     out[i] = s;
+ }
+ 
+-__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
++__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, const float* add2) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     float v[8];
+@@ -42,10 +42,11 @@
+ #pragma unroll
+     for (int k = 0; k < 8; ++k)
+         if (k < n_rows) s += w[k] * v[k];
++    if (add2) s += add2[i];   // a second card's weighted sum of its own rows
+     out[i] = add ? s + add[i] : s;
+ }
+ 
+-__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
++__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, const float* add2) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     const int t = blockIdx.y;
+@@ -56,6 +57,7 @@
+ #pragma unroll
+     for (int k = 0; k < 8; ++k)
+         if (k < n_rows) s += w[t * n_rows + k] * v[k];
++    if (add2) s += add2[(size_t) t * n + i];
+     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
+ }
+ 
+@@ -194,8 +196,8 @@
+ }
+ 
+ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
+-                         void* stream, const float* add) {
+-    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
++                         void* stream, const float* add, const float* add2) {
++    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, add2);
+ }
+ 
+ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
+@@ -258,8 +260,8 @@
+ }
+ 
+ void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
+-                           const float* add) {
+-    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
++                           const float* add, const float* add2) {
++    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, add2);
+ }
+ 
+ void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {
+--- a/src/models/deepseek41/ops.hpp	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/ops.hpp	2026-12-26 02:59:26.823416359 +0300
+@@ -46,7 +46,7 @@
+ /// out[i] = sum_k w[k] * r.p[k][i] for k < n_rows (the same order of summation as weighted_sum_rows).
+ /// With `add` set, out[i] = (sum) + add[i].
+ void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
+-                           const float* add = nullptr);
++                           const float* add = nullptr, const float* add2 = nullptr);
+ 
+ /// Row pointers of a window: token t's k-th routed expert is p[t * n_rows + k] (a window of up to kWindowRowPtrs entries).
+ constexpr int kWindowRowPtrs = 512;
+@@ -57,7 +57,7 @@
+ /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the
+ /// same order as weighted_sum_row_ptrs.
+ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
+-                         void* stream, const float* add = nullptr);
++                         void* stream, const float* add = nullptr, const float* add2 = nullptr);
+ 
+ /// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
+ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);
+--- a/src/models/deepseek41/ops_kernels_attn.cpp	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/ops_kernels_attn.cpp	2026-12-26 03:10:08.499902457 +0300
+@@ -260,13 +260,16 @@
+         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
+         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
+         // each layer orders their reuse; the other plans travel in a kernel's parameters
+-        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
++        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 8, kMapped) ||
+             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
+             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
+             cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
+             err = "deepseek41: cannot allocate the pinned expert staging";
+             return false;
+         }
++        if (peer_sum() && (!c.alloc((void**) &c.sum_zero, (size_t) g_.n_embd * 4) ||
++                           cudaMemset(c.sum_zero, 0, (size_t) g_.n_embd * 4) != cudaSuccess))
++            return oom(err);
+         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+         *c.h_join = 0;
+         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
+@@ -292,7 +295,7 @@
+     d_peer_join_ = sc_->d_peer_join;
+     DsModel::SharedTier& shared = m_.shared_tier(card_);
+     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
+-        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
++        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) (routed + rows) * g_.n_embd * 4, kMapped) != cudaSuccess)) {
+         (void) cudaGetLastError();
+         err = "deepseek41: cannot allocate the pinned expert staging";
+         return false;
+@@ -355,6 +358,7 @@
+                     std::string& err) {
+     if (!ensure_tier(err)) return false;
+     stage_rows(1, x, stream);
++    stage_weights(1, w, stream);
+     stage_ids(1, ids, stream);
+     return routed_experts_staged(il, x, ids, w, out, stream, err);
+ }
+--- a/src/models/deepseek41/ops_kernels.cpp	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/ops_kernels.cpp	2026-12-26 02:20:12.737473908 +0300
+@@ -586,7 +586,7 @@
+     // caches are small) the largest chunk the context allows
+     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
+                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
+-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
++    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? vision_room() : 0);
+     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
+     r.modules = mod_room;
+     return r;
+--- a/src/models/deepseek41/ops_kernels_internal.hpp	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/ops_kernels_internal.hpp	2026-12-26 03:10:08.499545270 +0300
+@@ -25,6 +25,7 @@
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/core/window_sync.hpp"
+ 
++#include <cstdlib>
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+@@ -40,7 +41,19 @@
+ 
+ constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
+ constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
++// BASALT_DS41_VISION_ROOM_MIB=N replaces kVisionRoom in the homes plan (0: none). With vision "dynamic" the encoder borrows the
++// copies per picture, so the room only moves slots from copies to homes; each home is an expert RAM need not hold.
++inline uint64_t vision_room();
+ constexpr uint64_t kVisionRoom = 3ull << 29;    // what the homes leave beside them when the pack carries a projector, whether or not vision is on: it sets the homes-or-copies plan, so the plan is the same in both; the encoder borrows the copies per picture and holds no memory of its own at rest
++inline uint64_t vision_room() {
++    static const uint64_t v = [] {
++        const char* e = std::getenv("BASALT_DS41_VISION_ROOM_MIB");
++        if (!e || !*e) return kVisionRoom;
++        const long n = std::atol(e);
++        return n >= 0 && n <= 4096 ? (uint64_t) n << 20 : kVisionRoom;
++    }();
++    return v;
++}
+ // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
+ struct ExpertPlan {
+     unsigned long long ptr[8];
+@@ -122,6 +135,7 @@
+     float* ex_rows = nullptr;
+     ExpertPlan* h_plan = nullptr;
+     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
++    float* sum_zero = nullptr;   // BASALT_PEER_SUM_ROWS: a row of +0.0 for the entries a second card summed itself
+     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
+     uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
+     uint32_t join_seq = 0;                           // the value h_join was last armed with
+@@ -278,6 +292,18 @@
+     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
+     void stage_rows(int T, const float* x, void* stream) override;
+ 
++    // BASALT_PEER_SUM_ROWS=1: a second card returns one weighted sum per token in place of one row per routed entry.
++    // The sum is taken in the card's plan order and added to the main card's sum last: same precision, another order.
++    static bool peer_sum() {
++        static const bool on = [] {
++            const char* v = std::getenv("BASALT_PEER_SUM_ROWS");
++            return v && *v == '1';
++        }();
++        return on;
++    }
++    void stage_weights(int T, const float* w, void* stream) override {
++        if (peer_sum() && w != nullptr) copy_words(w, d_ids_host_ + kLookupK, T * g_.n_used, stream);
++    }
+     void stage_ids(int T, const int32_t* ids, void* stream) override {
+         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
+     }
+--- a/src/models/deepseek41/ops_kernels_routed.cpp	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/ops_kernels_routed.cpp	2026-12-26 03:10:08.500817566 +0300
+@@ -36,7 +36,10 @@
+     if (peer) {
+         kernels::NativeExpertLayout limited = L;
+         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+-        if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
++        const bool psum = peer_sum() && !per_expert && !layer_is_exl3(el) && !peer->p2p_output();
++        if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, psum ? (const float*) (h_ids_ + kLookupK) : nullptr,
++                       psum ? (int64_t) m_.batch_rows() * K : -1))
++            return false;
+         armed.peer = peer;
+     }
+     await_ids(st, T * K);
+@@ -293,11 +296,12 @@
+     if (peer && !peer->run_fetched(err)) return false;
+     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
+     // launch and the next layer's are off the path from the last rows to the sum
++    const bool peer_summed = peer && peer->summed();   // its rows come as one sum per token, after the entries' rows
+     WindowRowPtrs rp{};
+     for (int r = 0; r < T * K; ++r)
+         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
+                       ? ex_rows_ + (size_t) r * n
+-                      : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
++                      : (peer_summed && lk.peer[uidx[r]]) ? sc_->sum_zero : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+     if (p2p_join) {
+         kernels::wait_word(d_peer_join_, peer_seq, stream);
+     } else if (cpu || reading || on_peer) {
+@@ -306,7 +310,7 @@
+         jw.armed = true;
+         kernels::wait_word(d_join_, jw.value, stream);
+     }
+-    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
++    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out, peer_summed ? d_rows_ + (size_t) m_.batch_rows() * K * n : nullptr);
+     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
+     bool overlap_ok = true;
+     if (overlap_fn_) {
+@@ -394,7 +398,10 @@
+     if (peer) {
+         kernels::NativeExpertLayout limited = L;
+         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+-        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
++        const bool psum = peer_sum() && !per_expert && !layer_is_exl3(el) && !peer->p2p_output();
++        if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, psum ? (const float*) (h_ids_ + kLookupK) : nullptr,
++                       psum ? (int64_t) m_.batch_rows() * K : -1))
++            return false;
+         armed.peer = peer;
+     }
+     if (shared_out) await_ids(st, K);
+@@ -605,11 +612,12 @@
+     if (peer && !peer->run_fetched(err)) return false;
+     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
+     // launch and the next layer's are off the path from the last rows to the sum
++    const bool peer_summed = peer && peer->summed();
+     RowPtrs rp{};
+     for (int k = 0; k < K; ++k)
+         rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
+                       ? ex_rows_ + (size_t) k * g_.n_embd
+-                      : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
++                      : (peer_summed && lk.peer[k]) ? sc_->sum_zero : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+     if (p2p_join) {
+         kernels::wait_word(d_peer_join_, peer_seq, stream);
+     } else if (cpu || reading || on_peer) {
+@@ -618,7 +626,8 @@
+         jw.armed = true;
+         kernels::wait_word(d_join_, jw.value, stream);
+     }
+-    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
++    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out,
++                          peer_summed ? d_rows_ + (size_t) m_.batch_rows() * K * g_.n_embd : nullptr);
+     bool overlap_ok = true;
+     if (overlap_fn_) {
+         auto fn = overlap_fn_;
+--- a/src/models/deepseek41/prefill.cpp	2026-12-25 19:49:00.907954031 +0300
++++ b/src/models/deepseek41/prefill.cpp	2026-12-26 02:20:12.740113539 +0300
+@@ -31,6 +31,7 @@
+ #include "models/deepseek41/stq_peer_prefill.hpp"
+ #include "basalt/core/expert_tier.hpp"
+ 
++#include <cstdlib>
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+@@ -663,6 +664,7 @@
+                const int32_t* next, int next_T, const std::function<void(int)>& live) {
+         const size_t n = (size_t) g_.n_embd;
+         std::string err;
++        const auto host_t0 = std::chrono::steady_clock::now();
+         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
+         const int32_t* tokens = embd ? dead.data() : tokens_in;
+         const size_t hist_before = hist.size();
+@@ -682,18 +684,42 @@
+             float* const emb = host_->embed.data();
+             for (int t0 = 0; t0 < T; t0 += rows) {
+                 const int nt = std::min(rows, T - t0);
+-                for (int i = 0; i < nt; ++i) {
+-                    const int t = t0 + i;
+-                    float* row = emb + (size_t) i * n;
+-                    if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
+-                    else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
++                // BASALT_DS41_EMBED_THREADS=N: the block's rows are read and dequantized by N threads (default 1, as upstream);
++                // each row is its own read and its own values, so the bits do not depend on N
++                static const int embed_threads = [] {
++                    const char* v = std::getenv("BASALT_DS41_EMBED_THREADS");
++                    const int k = v ? std::atoi(v) : 1;
++                    return k >= 1 && k <= 16 ? k : 1;
++                }();
++                const int nth = embd ? 1 : std::min(embed_threads, std::max(1, nt / 32));
++                std::vector<std::string> errs((size_t) nth);
++                std::vector<char> bad((size_t) nth, 0);
++                auto fill = [&](int w) {
++                    for (int i = (int) ((int64_t) nt * w / nth), e = (int) ((int64_t) nt * (w + 1) / nth); i < e; ++i) {
++                        const int t = t0 + i;
++                        float* row = emb + (size_t) i * n;
++                        if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
++                        else if (!m_.embedding_row(tokens[t], row, errs[(size_t) w])) {
++                            bad[(size_t) w] = 1;
++                            return;
++                        }
++                    }
++                };
++                {
++                    std::vector<std::thread> th;
++                    for (int w = 1; w < nth; ++w) th.emplace_back(fill, w);
++                    fill(0);
++                    for (std::thread& x : th) x.join();
+                 }
++                for (int w = 0; w < nth; ++w)
++                    if (bad[(size_t) w]) return fail(errs[(size_t) w]);
+                 DS_CUDA(cudaMemcpyAsync(cd_[0].cur, emb, (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
+                 broadcast_streams(cd_[0].cur, cd_[0].x + (size_t) t0 * kHcMult * n, nt, (int) n, st_[0]);
+                 DS_CUDA(cudaStreamSynchronize(st_[0]));
+             }
+         }
+         hist.insert(hist.end(), tokens, tokens + T);
++        const auto host_t1 = std::chrono::steady_clock::now();
+ 
+         // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
+         const EngramInfo& en = m_.pack().engram;
+@@ -717,6 +743,7 @@
+             if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+         }
+ 
++        const auto host_t2 = std::chrono::steady_clock::now();
+         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
+         const int yl = skip_layer();
+         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
+@@ -922,6 +949,9 @@
+                          "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",
+                          T, far_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,
+                          timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms, pass_ms);
++            const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++            basalt::log::info("basalt deepseek41", "prefill host before the layers of that chunk: embedding rows %.0f ms, engram issue %.0f ms; "
++                         "the whole chunk %.0f ms\n", ms(host_t0, host_t1), ms(host_t1, host_t2), ms(host_t0, std::chrono::steady_clock::now()));
+         }
+         rollback.commit = true;
+         return true;
+--- a/src/models/deepseek41/session_batch.cpp	2026-12-25 19:49:00.908954051 +0300
++++ b/src/models/deepseek41/session_batch.cpp	2026-12-26 02:59:26.819385531 +0300
+@@ -342,6 +342,7 @@
+             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
+                                      lossy_->route_counts(), st);
+         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
++        ops_->stage_weights(R, rw_, st);
+         ops_->stage_ids(R, ids_, st);
+         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+--- a/src/models/deepseek41/session_internal.hpp	2026-12-25 19:49:00.908954051 +0300
++++ b/src/models/deepseek41/session_internal.hpp	2026-12-26 02:21:40.054952093 +0300
+@@ -42,6 +42,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -186,6 +187,8 @@
+         return t;
+     }
+     ExpertCounts expert_counts() const override;
++    void between_requests() override;
++    void end_serving() override;
+     std::vector<CardExperts> experts_by_card() const override;
+     double off_card_expert_share() const override;
+     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+@@ -267,6 +270,9 @@
+     bool batch_end(std::optional<cudaError_t> synced) override;
+ public:
+ private:
++    void save_profile(const char* why);
++    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
++    int64_t saved_lookups_ = 0;
+     // session_prompt.cpp
+     bool make_prefill_fit(int tokens, std::string& err);
+     uint64_t prefill_lend_bytes(int tokens) const;
+--- a/src/models/deepseek41/session_state.cpp	2026-12-25 19:49:00.908954051 +0300
++++ b/src/models/deepseek41/session_state.cpp	2026-12-26 02:21:40.063397367 +0300
+@@ -1,8 +1,43 @@
+ // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
+ #include "models/deepseek41/session_internal.hpp"
++#include "basalt/core/profile_learning.hpp"
+ 
+ namespace basalt::models::deepseek41 {
+ 
++void Session::between_requests() {
++    const auto& opt = m_.tiers();
++    if (core::profile_save_due(!opt.expert_profile_save.empty(), opt.expert_profile_save_min,
++                               profile_saved_at_, std::chrono::steady_clock::now())) save_profile("periodic");
++}
++
++void Session::end_serving() {
++    if (!m_.tiers().expert_profile_save.empty()) save_profile("exit");
++}
++
++void Session::save_profile(const char* why) {
++    // All slots share the model's tiers. The serving loop calls only slot zero once the last request finishes.
++    int64_t lookups = 0;
++    for (int card = 0; card < m_.cards(); ++card) {
++        const auto& t = m_.shared_tier(card).tier;
++        if (!t) return;
++        lookups += t->lookups() + t->offloaded();
++    }
++    if (lookups == saved_lookups_) return;
++    profile_saved_at_ = std::chrono::steady_clock::now();
++    std::vector<std::pair<int32_t, int32_t>> pairs;
++    for (int card = 0; card < m_.cards(); ++card) m_.shared_tier(card).tier->append_profile(pairs);
++    const auto& path = m_.tiers().expert_profile_save;
++    std::string err;
++    if (pairs.size() != (size_t) g_.n_layers * g_.n_expert) {
++        basalt::log::warn("basalt serve", "the expert profile was not saved: incomplete layer coverage");
++    } else if (core::write_expert_profile(path, m_.tiers().paths.front(), g_.n_layers, g_.n_expert, pairs, err)) {
++        saved_lookups_ = lookups;
++        basalt::log::info("basalt serve", "expert profile saved to %s (%s)", path.c_str(), why);
++    } else {
++        basalt::log::warn("basalt serve", "the expert profile was not saved: %s", err.c_str());
++    }
++}
++
+ model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
+     if (save) {
+--- a/src/models/deepseek41/session_step.cpp	2026-12-25 19:49:00.908954051 +0300
++++ b/src/models/deepseek41/session_step.cpp	2026-12-26 02:59:26.819159212 +0300
+@@ -197,6 +197,7 @@
+     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
+     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
+     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
++    ops_->stage_weights(T, rw_, st);
+     ops_->stage_ids(T, ids_, st);
+     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+     // it needs no routing: it runs while the host finds the routed experts' places
+--- a/src/models/qwen4exp/flags.cpp	2026-12-25 19:49:00.926954421 +0300
++++ b/src/models/qwen4exp/flags.cpp	2026-12-26 02:21:40.054968424 +0300
+@@ -86,8 +86,6 @@
+     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
+     case Flag::no_prompt_split: o.no_prompt_split = true; break;
+     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
+-    case Flag::expert_profile_save: o.expert_profile_save = text; break;
+-    case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
+     case Flag::gpu_stages: o.gpu_stages = true; break;
+     case Flag::kv_disk: o.kv_disk = text; break;
+     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
+--- a/src/models/qwen4exp/serve/tier_profile.cpp	2026-12-25 19:49:00.934954585 +0300
++++ b/src/models/qwen4exp/serve/tier_profile.cpp	2026-12-26 02:21:40.063397367 +0300
+@@ -21,7 +21,7 @@
+     std::string e;
+     const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
+                                                            profile_loaded);
+-    if (basalt::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
++    if (basalt::core::write_expert_profile(o.expert_profile_save, o.model, g.n_layers, g.n_expert, ranked, e))
+         basalt::log::info("basalt serve", "expert profile saved to %s (%s)", o.expert_profile_save.c_str(),
+                      why);
+     else
+--- a/src/models/qwen4exp/serve/tier_profile.hpp	2026-12-25 19:49:00.934954585 +0300
++++ b/src/models/qwen4exp/serve/tier_profile.hpp	2026-12-26 02:21:40.054968424 +0300
+@@ -1,7 +1,7 @@
+ // src/models/qwen4exp/serve/tier_profile.hpp - periodic-save timing and in-flight residency helpers (CPU only).
+ #pragma once
+ 
+-#include <chrono>
++#include "basalt/core/profile_learning.hpp"
+ #include <cstddef>
+ #include <cstdint>
+ #include <utility>
+@@ -9,12 +9,7 @@
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
+-inline bool profile_save_due(bool enabled, double interval_min,
+-                             std::chrono::steady_clock::time_point saved_at,
+-                             std::chrono::steady_clock::time_point now) {
+-    if (!enabled || interval_min <= 0.0) return false;
+-    return now - saved_at >= std::chrono::duration<double, std::ratio<60>>(interval_min);
+-}
++using basalt::core::profile_save_due;
+ 
+ template <class Swap>
+ std::vector<uint8_t> profile_residency(int64_t n_expert, const std::vector<int32_t>& host_res,
+--- a/src/program/cli/arguments.cpp	2026-12-25 19:49:00.938083008 +0300
++++ b/src/program/cli/arguments.cpp	2026-12-26 02:21:40.054968424 +0300
+@@ -277,6 +277,8 @@
+         break;
+     }
+     case Flag::expert_profile: o.expert_profile = text; break;
++    case Flag::expert_profile_save: o.expert_profile_save = text; break;
++    case Flag::expert_profile_save_every: o.expert_profile_save_min = v.real; break;
+     case Flag::resident_budget_gib: {
+         const char* raw = args.next(row.name);
+         char* end = nullptr;
+--- a/src/program/cli/flag_help.inc	2026-12-25 19:49:00.938381641 +0300
++++ b/src/program/cli/flag_help.inc	2026-12-26 02:21:40.055028191 +0300
+@@ -233,12 +233,11 @@
+ "  --gpu-stages         capture the layer as three graphs (mixer / ffn+router / post)\n"
+ "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
+ "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
+-"  --expert-profile-save P  --serve: save what the adaptive tier learned (the experts in\n"
+-"                       VRAM, then the routing counted since the start) as a profile at P, on\n"
+-"                       QUIT and every --expert-profile-save-every MIN minutes (default 10;\n"
+-"                       0 = on QUIT only) between requests; a start with P already there\n"
+-"                       places that profile instead of the engine's; it is the format of\n"
+-"                       data/profiles\n"
++"  --expert-profile-save P  --serve: save learned expert placement to P on QUIT and between\n"
++"                       requests every --expert-profile-save-every MIN minutes (default 10;\n"
++"                       0 = on QUIT only). The next start reads P. Qwen4 ranks resident\n"
++"                       experts first; DeepSeek ranks by decode lookups within each layer\n"
++"                       and expert size, with --expert-profile taking precedence at start.\n"
+ "  --expert-cache N|auto  keep N expert blobs resident in VRAM and compute their rows on the\n"
+ "                       GPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\n"
+ "                       left after the weights, the session and --vram-reserve-mib\n"
+--- a/src/program/generate/adapter.cpp	2026-12-25 19:49:00.938381641 +0300
++++ b/src/program/generate/adapter.cpp	2026-12-26 02:21:40.063397367 +0300
+@@ -7,6 +7,7 @@
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/core/checkpoint_transfer.hpp"
+ #include "basalt/core/diag.hpp"
++#include "basalt/core/expert_cache.hpp"
+ #include "basalt/core/model_file.hpp"
+ #include "basalt/core/progress.hpp"
+ #include "basalt/core/shipped_profiles.hpp"
+@@ -413,11 +414,19 @@
+     lreq.sessions = std::max(o.batch, 1);
+     lreq.vision = o.vision;
+     lreq.expert_profile = o.expert_profile;
++    if (o.serve && !o.expert_profile_save.empty()) {
++        if (!basalt::core::check_profile_save_path(o.expert_profile_save, o.model, err)) return false;
++        lreq.expert_profile_save = o.expert_profile_save;
++        lreq.expert_profile_save_min = o.expert_profile_save_min;
++        uint64_t bytes = 0;
++        if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
++            lreq.expert_profile = o.expert_profile_save;
++    }
+     const std::string key = profile_key(model_file.meta());
+     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
+         std::vector<std::string> need;
+         for (const std::string& name : adapter.shipped_profiles(key)) {
+-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
++            if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
+         }
+         const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
+         if (!miss.empty()) {
+--- a/src/program/serve/session_runtime.hpp	2026-12-25 19:49:00.939954688 +0300
++++ b/src/program/serve/session_runtime.hpp	2026-12-26 02:21:40.055028191 +0300
+@@ -75,6 +75,7 @@
+     int init_before_input() override;
+     std::string identity_words() const;
+     int init_after_input() override;
++    void at_exit() override { sessions_[0]->end_serving(); }
+     void print_info() override;
+     bool prompt_window_ready();
+     bool read_window_ready();
+--- a/tests/core/expert_profile_save_test.cpp	2026-12-25 19:49:00.943954770 +0300
++++ b/tests/core/expert_profile_save_test.cpp	2026-12-26 02:21:40.063397367 +0300
+@@ -2,12 +2,15 @@
+ // the profile the engine started from) and write_expert_profile's file, byte for byte the profile format,
+ // read back by read_expert_profile.  CPU only: no device is touched.
+ #include "basalt/core/expert_cache.hpp"
++#include "basalt/core/profile_learning.hpp"
+ #include "tier_profile.hpp"
+ 
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+ #include <filesystem>
++#include <fstream>
++#include <iterator>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -23,6 +26,19 @@
+ }  // namespace
+ 
+ int main() {
++    {
++        const std::vector<int32_t> prior_order = {4, 3, 0, 2, 1, 5};
++        const uint64_t bytes[] = {16, 16, 32, 32, 16, 32};
++        const uint64_t counts[] = {2, 9, 6, 0, 2, 6};
++        auto order = prior_order;
++        basalt::core::rank_by_lookups(order, counts, [&](int e) { return bytes[e]; });
++        check(order == std::vector<int32_t>{1, 2, 4, 5, 0, 3}, "equal-size experts by lookups, prior order on ties");
++        for (size_t i = 0; i < order.size(); ++i)
++            check(bytes[order[i]] == bytes[prior_order[i]], "prefix budgets preserved");
++        const uint64_t cold[6] = {};
++        basalt::core::rank_by_lookups(order, cold, [](int) { return 16; });
++        check(order == std::vector<int32_t>{1, 2, 4, 5, 0, 3}, "cold restart preserves the saved ranking");
++    }
+     using Pair = std::pair<int32_t, int32_t>;
+     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
+     std::vector<uint8_t> resident(12, 0);
+@@ -44,11 +60,35 @@
+     check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) &&
+           r0[3] == Pair(1, 3) && r0[4] == Pair(0, 1) && r0[5] == Pair(0, 0), "without heat: resident, then prior");
+ 
+-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "profile_save_test";
+-    std::filesystem::create_directories(dir);
++    namespace fs = std::filesystem;
++    const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
++    const fs::path dir = "profile_save_test_" + std::to_string(id);
++    if (!fs::create_directory(dir)) return 1;
++    const auto model = fs::absolute(dir / "model.tmp").string();
++    const std::string sentinel = "disposable model bytes";
++    std::ofstream(model, std::ios::binary) << sentinel;
++    auto unchanged = [&] {
++        std::ifstream in(model, std::ios::binary);
++        check(std::string(std::istreambuf_iterator<char>(in), {}) == sentinel, "model bytes unchanged");
++    };
+     const std::string path = (dir / "learned.bin").string();
+     std::string err;
+-    check(basalt::core::write_expert_profile(path, L, E, r, err), "written");
++    auto refuse = [&](const std::string& output) {
++        check(!basalt::core::check_profile_save_path(output, model, err), "load refuses model alias");
++        check(!basalt::core::write_expert_profile(output, model, L, E, r, err), "save refuses model alias");
++        unchanged();
++    };
++    refuse((dir / "model.tmp").string());
++    refuse((dir / "model").string());
++    check(basalt::core::check_profile_save_path(path, model, err), "absent output and temporary file allowed");
++    for (const auto& alias : {path, path + ".tmp"}) {
++        fs::create_hard_link(model, alias);
++        refuse(path);
++        check(fs::equivalent(model, alias), "refused save preserves hard link");
++        fs::remove(alias);
++    }
++    check(!basalt::core::check_profile_save_path(path, model + ".missing", err), "missing model refused");
++    check(basalt::core::write_expert_profile(path, model, L, E, r, err), "written");
+     check(!std::filesystem::exists(path + ".tmp"), "no temporary file left");
+     // the profile format's bytes for the same ranking
+     std::vector<uint8_t> want;
+@@ -70,10 +110,12 @@
+     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r && slots == 12,
+           "read back by the loader");
+     // a second save replaces the first (the rename over an existing file)
+-    check(basalt::core::write_expert_profile(path, L, E, r0, err), "written again");
++    std::ofstream(path + ".tmp") << "stale";
++    check(basalt::core::write_expert_profile(path, model, L, E, r0, err), "distinct existing paths allowed");
++    unchanged();
+     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0, "replaced");
+-    check(!basalt::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
+-    check(!basalt::core::write_expert_profile(path, L, E, {{1, 2}, {1, 2}}, err), "a duplicate pair is refused");
++    check(!basalt::core::write_expert_profile(path, model, L, E, {{3, 0}}, err), "a pair out of range is refused");
++    check(!basalt::core::write_expert_profile(path, model, L, E, {{1, 2}, {1, 2}}, err), "a duplicate pair is refused");
+     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0,
+           "a refused save keeps the file");
+     // Corrupt profiles: duplicate pairs, n_ranked > n_layers * n_expert, and invalid geometry are refused without clobbering `back`.

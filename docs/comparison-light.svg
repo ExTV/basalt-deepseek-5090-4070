@@ -1,83 +1,83 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 746" width="1000" height="746" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Basalt with four patches against the same Basalt commit without them, DeepSeek V4.1 Flash on one PC: six speed measurements and three checks">
-<rect width="1000" height="746" rx="10" fill="#fcfcfb"/>
-<text x="30" y="42" font-size="22" font-weight="600" fill="#0b0b0b">Same PC, same model file: Basalt with four patches against Basalt as it ships</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 762" width="1000" height="762" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Basalt with all the patches against Basalt as it ships, DeepSeek V4.1 Flash on one PC: six speed measurements and three checks">
+<rect width="1000" height="762" rx="10" fill="#fcfcfb"/>
+<text x="30" y="42" font-size="22" font-weight="600" fill="#0b0b0b">Same PC, same model file: Basalt with all the patches against Basalt as it ships</text>
 <text x="30" y="66" font-size="13.5" fill="#52514e">RTX 5090 + RTX 4070 Ti SUPER (PCIe 3.0 x1), 96 GB of RAM. DeepSeek V4.1 Flash 1214 (763B) IQ1_M, 524,288-token context.</text>
 <rect x="30" y="82" width="12" height="12" rx="2" fill="#2a78d6"/>
-<text x="48" y="93" font-size="13" fill="#0b0b0b">Patched (Basalt main 076ecfb59 + 4 patches)</text>
-<rect x="380" y="82" width="12" height="12" rx="2" fill="#eb6834"/>
-<text x="398" y="93" font-size="13" fill="#0b0b0b">Upstream (the same commit, its fastest settings here)</text>
+<text x="48" y="93" font-size="13" fill="#0b0b0b">Patched (Basalt main 2fefceb0d + patches 0001-0014)</text>
+<rect x="430" y="82" width="12" height="12" rx="2" fill="#eb6834"/>
+<text x="448" y="93" font-size="13" fill="#0b0b0b">Upstream (Basalt main 076ecfb59, its fastest settings here)</text>
 <text x="30" y="136" font-size="15" font-weight="600" fill="#0b0b0b">Decode speed, code</text>
 <text x="30" y="154" font-size="12" fill="#898781">tokens per second, mean of 3 answers, higher is better</text>
 <line x1="96" y1="168" x2="96" y2="226" stroke="#c3c2b7" stroke-width="1"/>
 <text x="30" y="185.5" font-size="12" fill="#52514e">Patched</text>
 <path d="M96,174 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#2a78d6"/>
-<text x="253.0" y="185.5" font-size="13" font-weight="600" fill="#0b0b0b">103</text>
+<text x="253.0" y="185.5" font-size="13" font-weight="600" fill="#0b0b0b">135</text>
 <text x="30" y="213.5" font-size="12" fill="#52514e">Upstream</text>
-<path d="M96,202 h99.4 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-99.4 z" fill="#eb6834"/>
-<text x="206.4" y="213.5" font-size="13" font-weight="600" fill="#0b0b0b">71</text>
-<text x="96" y="248" font-size="12.5" fill="#52514e">1.5x faster</text>
+<path d="M96,202 h74.9 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-74.9 z" fill="#eb6834"/>
+<text x="181.9" y="213.5" font-size="13" font-weight="600" fill="#0b0b0b">71</text>
+<text x="96" y="248" font-size="12.5" fill="#52514e">1.9x faster</text>
 <text x="350" y="136" font-size="15" font-weight="600" fill="#0b0b0b">Decode speed, prose</text>
 <text x="350" y="154" font-size="12" fill="#898781">tokens per second, mean of 3 answers, higher is better</text>
 <line x1="416" y1="168" x2="416" y2="226" stroke="#c3c2b7" stroke-width="1"/>
 <text x="350" y="185.5" font-size="12" fill="#52514e">Patched</text>
 <path d="M416,174 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#2a78d6"/>
-<text x="573.0" y="185.5" font-size="13" font-weight="600" fill="#0b0b0b">84</text>
+<text x="573.0" y="185.5" font-size="13" font-weight="600" fill="#0b0b0b">101</text>
 <text x="350" y="213.5" font-size="12" fill="#52514e">Upstream</text>
-<path d="M416,202 h97.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-97.8 z" fill="#eb6834"/>
-<text x="524.8" y="213.5" font-size="13" font-weight="600" fill="#0b0b0b">57</text>
-<text x="416" y="248" font-size="12.5" fill="#52514e">1.5x faster</text>
-<text x="670" y="136" font-size="15" font-weight="600" fill="#0b0b0b">Two chats at once</text>
-<text x="670" y="154" font-size="12" fill="#898781">tokens per second, both added, higher is better</text>
+<path d="M416,202 h80.7 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-80.7 z" fill="#eb6834"/>
+<text x="507.7" y="213.5" font-size="13" font-weight="600" fill="#0b0b0b">57</text>
+<text x="416" y="248" font-size="12.5" fill="#52514e">1.8x faster</text>
+<text x="670" y="136" font-size="15" font-weight="600" fill="#0b0b0b">Decode speed, JSON</text>
+<text x="670" y="154" font-size="12" fill="#898781">tokens per second, mean of 3 answers, higher is better</text>
 <line x1="736" y1="168" x2="736" y2="226" stroke="#c3c2b7" stroke-width="1"/>
 <text x="670" y="185.5" font-size="12" fill="#52514e">Patched</text>
 <path d="M736,174 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#2a78d6"/>
-<text x="893.0" y="185.5" font-size="13" font-weight="600" fill="#0b0b0b">133</text>
+<text x="893.0" y="185.5" font-size="13" font-weight="600" fill="#0b0b0b">136</text>
 <text x="670" y="213.5" font-size="12" fill="#52514e">Upstream</text>
-<path d="M736,202 h102.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-102.0 z" fill="#eb6834"/>
-<text x="849.0" y="213.5" font-size="13" font-weight="600" fill="#0b0b0b">94</text>
-<text x="736" y="248" font-size="12.5" fill="#52514e">1.4x faster</text>
+<path d="M736,202 h74.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-74.3 z" fill="#eb6834"/>
+<text x="821.3" y="213.5" font-size="13" font-weight="600" fill="#0b0b0b">71</text>
+<text x="736" y="248" font-size="12.5" fill="#52514e">1.9x faster</text>
 <text x="30" y="308" font-size="15" font-weight="600" fill="#0b0b0b">103K-token prompt</text>
 <text x="30" y="326" font-size="12" fill="#898781">seconds to read, lower is better</text>
 <line x1="96" y1="340" x2="96" y2="398" stroke="#c3c2b7" stroke-width="1"/>
 <text x="30" y="357.5" font-size="12" fill="#52514e">Patched</text>
-<path d="M96,346 h56.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-56.2 z" fill="#2a78d6"/>
-<text x="163.2" y="357.5" font-size="13" font-weight="600" fill="#0b0b0b">21.1 s</text>
+<path d="M96,346 h51.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-51.6 z" fill="#2a78d6"/>
+<text x="158.6" y="357.5" font-size="13" font-weight="600" fill="#0b0b0b">19.5 s</text>
 <text x="30" y="385.5" font-size="12" fill="#52514e">Upstream</text>
 <path d="M96,374 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#eb6834"/>
 <text x="253.0" y="385.5" font-size="13" font-weight="600" fill="#0b0b0b">52.6 s</text>
-<text x="96" y="420" font-size="12.5" fill="#52514e">2.5x faster</text>
+<text x="96" y="420" font-size="12.5" fill="#52514e">2.7x faster</text>
 <text x="350" y="308" font-size="15" font-weight="600" fill="#0b0b0b">236K-token prompt</text>
 <text x="350" y="326" font-size="12" fill="#898781">seconds to read, lower is better</text>
 <line x1="416" y1="340" x2="416" y2="398" stroke="#c3c2b7" stroke-width="1"/>
 <text x="350" y="357.5" font-size="12" fill="#52514e">Patched</text>
-<path d="M416,346 h42.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-42.6 z" fill="#2a78d6"/>
-<text x="469.6" y="357.5" font-size="13" font-weight="600" fill="#0b0b0b">38.1 s</text>
+<path d="M416,346 h44.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-44.2 z" fill="#2a78d6"/>
+<text x="471.2" y="357.5" font-size="13" font-weight="600" fill="#0b0b0b">39.4 s</text>
 <text x="350" y="385.5" font-size="12" fill="#52514e">Upstream</text>
 <path d="M416,374 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#eb6834"/>
 <text x="573.0" y="385.5" font-size="13" font-weight="600" fill="#0b0b0b">122.7 s</text>
-<text x="416" y="420" font-size="12.5" fill="#52514e">3.2x faster</text>
-<text x="670" y="308" font-size="15" font-weight="600" fill="#0b0b0b">503K-token prompt</text>
-<text x="670" y="326" font-size="12" fill="#898781">seconds to read, lower is better</text>
+<text x="416" y="420" font-size="12.5" fill="#52514e">3.1x faster</text>
+<text x="670" y="308" font-size="15" font-weight="600" fill="#0b0b0b">Decode inside a 103K chat</text>
+<text x="670" y="326" font-size="12" fill="#898781">tokens per second, one answer, higher is better</text>
 <line x1="736" y1="340" x2="736" y2="398" stroke="#c3c2b7" stroke-width="1"/>
 <text x="670" y="357.5" font-size="12" fill="#52514e">Patched</text>
-<path d="M736,346 h35.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-35.3 z" fill="#2a78d6"/>
-<text x="782.3" y="357.5" font-size="13" font-weight="600" fill="#0b0b0b">79.4 s</text>
+<path d="M736,346 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#2a78d6"/>
+<text x="893.0" y="357.5" font-size="13" font-weight="600" fill="#0b0b0b">105</text>
 <text x="670" y="385.5" font-size="12" fill="#52514e">Upstream</text>
-<path d="M736,374 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#eb6834"/>
-<text x="893.0" y="385.5" font-size="13" font-weight="600" fill="#0b0b0b">303.0 s</text>
-<text x="736" y="420" font-size="12.5" fill="#52514e">3.8x faster</text>
+<path d="M736,374 h83.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-83.1 z" fill="#eb6834"/>
+<text x="830.1" y="385.5" font-size="13" font-weight="600" fill="#0b0b0b">61</text>
+<text x="736" y="420" font-size="12.5" fill="#52514e">1.7x faster</text>
 <line x1="30" y1="448" x2="970" y2="448" stroke="#c3c2b7" stroke-width="1"/>
-<text x="30" y="476" font-size="17" font-weight="600" fill="#0b0b0b">Drive load and answers</text>
-<text x="30" y="510" font-size="15" font-weight="600" fill="#0b0b0b">Read from the SSD</text>
-<text x="30" y="528" font-size="12" fill="#898781">GiB during one 103K-token prompt, lower is better</text>
+<text x="30" y="476" font-size="17" font-weight="600" fill="#0b0b0b">Long chats and answers</text>
+<text x="30" y="510" font-size="15" font-weight="600" fill="#0b0b0b">Next turn in a 103K chat</text>
+<text x="30" y="528" font-size="12" fill="#898781">seconds until the first token, lower is better</text>
 <line x1="96" y1="542" x2="96" y2="600" stroke="#c3c2b7" stroke-width="1"/>
 <text x="30" y="559.5" font-size="12" fill="#52514e">Patched</text>
-<path d="M96,548 h20.4 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-20.4 z" fill="#2a78d6"/>
-<text x="127.4" y="559.5" font-size="13" font-weight="600" fill="#0b0b0b">26 GiB</text>
+<path d="M96,548 h64.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-64.2 z" fill="#2a78d6"/>
+<text x="171.2" y="559.5" font-size="13" font-weight="600" fill="#0b0b0b">0.5 s</text>
 <text x="30" y="587.5" font-size="12" fill="#52514e">Upstream</text>
 <path d="M96,576 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#eb6834"/>
-<text x="253.0" y="587.5" font-size="13" font-weight="600" fill="#0b0b0b">160 GiB</text>
-<text x="96" y="622" font-size="12.5" fill="#52514e">6.1x less; hottest sensor 95 C against 107 C</text>
+<text x="253.0" y="587.5" font-size="13" font-weight="600" fill="#0b0b0b">1.1 s</text>
+<text x="96" y="622" font-size="12.5" fill="#52514e">2.2x sooner</text>
 <text x="350" y="510" font-size="15" font-weight="600" fill="#0b0b0b">Needle test</text>
 <text x="350" y="528" font-size="12" fill="#898781">codes found in a 238K-token prompt, of 10, higher is better</text>
 <line x1="416" y1="542" x2="416" y2="600" stroke="#c3c2b7" stroke-width="1"/>
@@ -98,8 +98,9 @@
 <path d="M736,576 h146.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-146.0 z" fill="#eb6834"/>
 <text x="893.0" y="587.5" font-size="13" font-weight="600" fill="#0b0b0b">20 / 20</text>
 <text x="736" y="622" font-size="12.5" fill="#52514e">patched: 19 in one step, 1 over two</text>
-<text x="30" y="680" font-size="11.5" fill="#898781">Measured 2026-12-23, one fresh start per configuration, default thinking, one request at a time unless named. Patched: 4070 filled,</text>
-<text x="30" y="696" font-size="11.5" fill="#898781">8 GiB of experts left on the SSD. Upstream: 4070 holding 3.6 GiB (7.2 GiB for the 503K prompt and the two chats), 13 to 23 GiB on the SSD.</text>
-<text x="30" y="712" font-size="11.5" fill="#898781">The patches move every expert of layers 0-19 off the SSD and off the slow card, read the n-gram table from a file without btrfs</text>
-<text x="30" y="728" font-size="11.5" fill="#898781">checksums, and let those layers fetch missed experts over the 5090's link.</text>
+<text x="30" y="680" font-size="11.5" fill="#898781">Same test script, one fresh start each, default thinking, one request at a time. Patched: measured 2026-12-26, 4070 filled, 8 GiB of experts</text>
+<text x="30" y="696" font-size="11.5" fill="#898781">left on the SSD, learned expert profile on (decode on prompts the profile had not seen gained less). Upstream: measured 2026-12-23, 4070</text>
+<text x="30" y="712" font-size="11.5" fill="#898781">holding 3.6 GiB, 13 GiB of experts on the SSD; later upstream commits tied it on decode and unmodified 2fefceb0d stops on long prompts here.</text>
+<text x="30" y="728" font-size="11.5" fill="#898781">The patches keep layers 0-19 off the SSD and off the slow card, read the n-gram table without btrfs checksums, sum the 4070's rows on the</text>
+<text x="30" y="744" font-size="11.5" fill="#898781">card and send it 8-bit activations, keep the 5090's expert copies through mid-size prompts, and add CPU and embedding threads.</text>
 </svg>

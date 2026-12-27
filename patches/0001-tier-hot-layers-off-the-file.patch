@@ -1,6 +1,6 @@
 --- a/include/basalt/core/expert_tier.hpp
 +++ b/include/basalt/core/expert_tier.hpp
-@@ -714,6 +714,24 @@
+@@ -731,6 +731,24 @@
      core::policy::Homes homes_;
      std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
      int cover_ = 0;                         ///< experts per layer in the RAM tier
@@ -27,7 +27,7 @@
      std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
 --- a/src/core/expert_tier.cpp
 +++ b/src/core/expert_tier.cpp
-@@ -512,6 +512,27 @@
+@@ -515,6 +515,27 @@
      }
      if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
      if (!peers_.empty()) peer_set_homes(homes_.peer);
@@ -55,7 +55,7 @@
      ram_places_ = 0;
      lead_on_ = false;
      ram_home_.clear();
-@@ -690,7 +711,7 @@
+@@ -693,7 +714,7 @@
          for (int l = 0; l < n_layers_; ++l)
              resident_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                                    ? ram_compact_span_[(size_t) l]
@@ -64,7 +64,7 @@
          std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
                      (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
          std::fflush(stdout);
-@@ -915,6 +936,15 @@
+@@ -920,6 +941,15 @@
  program::ExpertSpill ExpertTier::spill() const {
      uint64_t one_each = 0;
      for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
@@ -82,7 +82,7 @@
  
 --- a/src/core/expert_tier_lookup.cpp
 +++ b/src/core/expert_tier_lookup.cpp
-@@ -209,7 +209,7 @@
+@@ -230,7 +230,7 @@
      for (int l = 0; l < n_layers_; ++l)
          n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                   ? ram_compact_span_[(size_t) l]
@@ -93,16 +93,16 @@
  
 --- a/src/core/expert_tier_ram.cpp
 +++ b/src/core/expert_tier_ram.cpp
-@@ -70,7 +70,7 @@
+@@ -128,7 +128,7 @@
          for (int r = 0; r < n_expert_; ++r) {
              const int e = ranked(l, r);
              const size_t idx = (size_t) l * n_expert_ + e;
--            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
-+            switch (core::policy::place_of_rank(homes_at(l), homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
++            switch (core::policy::place_of_rank(homes_at(l), homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
                  case core::policy::Place::Main: {
                      int32_t slot = -1;
                      if (base_cap_.empty()) {
-@@ -119,6 +119,10 @@
+@@ -177,6 +177,10 @@
          std::sort(held.begin(), held.end());
          for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
          most = std::max(most, (int) held.size());
@@ -112,8 +112,8 @@
 +        }
      }
      cover_ = most;
-     if (cover_ <= 0 && device_home.empty()) return true;
-@@ -144,7 +148,7 @@
+     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
+@@ -203,7 +207,7 @@
                  }
                  ram_compact_span_[(size_t) l] = off;
              } else {
@@ -122,7 +122,7 @@
              }
          }
      }
-@@ -157,7 +161,7 @@
+@@ -216,7 +220,7 @@
          if (cover_ <= 0) continue;
          const uint64_t span = ram_compact_[(size_t) l]
                                    ? ram_compact_span_[(size_t) l]
@@ -131,16 +131,16 @@
          ram_total += core::ram_padded(span);
      }
      const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-@@ -165,7 +169,7 @@
+@@ -231,7 +235,7 @@
      for (int l = 0; l < n_layers_; ++l) {
          const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
          if (cover_ <= 0) continue;
 -        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
 +        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_at(l) + 1);
-         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
              err = s_.name + ": cannot allocate the RAM expert tier";
              return false;
-@@ -493,7 +497,7 @@
+@@ -582,7 +586,7 @@
      for (int l = 0; l < n_layers_; ++l)
          loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                              ? ram_compact_span_[(size_t) l]

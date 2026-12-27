@@ -1,0 +1,23 @@
+{
+ "version": 2,
+ "models": [
+  {
+   "model": "/path/to/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-Huihui-L8-28.basalt",
+   "alias": "deepseek-v4.1-flash",
+   "gpu": "0,1",
+   "max-context": 524288,
+   "kv": "fp8",
+   "vision": "dynamic",
+   "temperature": 1.0,
+   "top-p": 1.0,
+   "gpu-mode": "peer",
+   "ram-reserve-mib": 800,
+   "expert-profile-save": "/path/to/deepseek41-learned.prof",
+   "peer-reserve-mib": 1300
+  }
+ ],
+ "server": {
+  "host": "127.0.0.1",
+  "port": 8888
+ }
+}

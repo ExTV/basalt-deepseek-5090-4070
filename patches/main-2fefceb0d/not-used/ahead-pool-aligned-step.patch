@@ -1,0 +1,45 @@
+diff --git a/src/models/deepseek41/prefill_ffn_ahead.cpp b/src/models/deepseek41/prefill_ffn_ahead.cpp
+index 910d25972..944305fa1 100644
+--- a/src/models/deepseek41/prefill_ffn_ahead.cpp
++++ b/src/models/deepseek41/prefill_ffn_ahead.cpp
+@@ -494,7 +494,7 @@ bool PrefillFfnImpl::ahead_buffers() {
+     if (ahead_ready_) return true;
+     const size_t E = (size_t) cap_ * g_.n_used;
+     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
+-    if (!ahead_pool_ && !dev(ahead_pool_, slot_ * kAheadBlobs)) return false;
++    if (!ahead_pool_ && !dev(ahead_pool_, pool_step() * kAheadBlobs)) return false;
+     for (Stage& b : dstage_) {
+         if ((!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
+             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
+@@ -571,7 +571,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
+     if (!zero_copy) {
+         const int off = (int) (D.blob_lo % kAheadBlobs);
+         const int base = (off + kStageExperts > kAheadBlobs) ? 0 : off;
+-        D.blobs = ahead_pool_ + (size_t) base * slot_;
++        D.blobs = ahead_pool_ + (size_t) base * pool_step();
+         for (int k = 0; k < kStageExperts; ++k) ahead_slot_owner_[base + k] = seq;
+     } else {
+         D.blobs = nullptr;
+@@ -595,7 +595,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
+         uint8_t* dst = nullptr;
+         if (zero_copy) {
+             const int s_idx = (int) (cursor++ % kAheadBlobs);
+-            dst = ahead_pool_ + (size_t) s_idx * slot_;
++            dst = ahead_pool_ + (size_t) s_idx * pool_step();
+             ahead_slot_owner_[s_idx] = seq;
+         } else {
+             dst = D.blobs + staged_stride(el) * (size_t) q;
+diff --git a/src/models/deepseek41/prefill_ffn_internal.hpp b/src/models/deepseek41/prefill_ffn_internal.hpp
+index 4f23953a8..62aefa716 100644
+--- a/src/models/deepseek41/prefill_ffn_internal.hpp
++++ b/src/models/deepseek41/prefill_ffn_internal.hpp
+@@ -255,6 +255,9 @@ private:
+     static constexpr int kAheadDesc = 24;
+     int64_t issued_ = 0, consumed_ = 0;
+     uint8_t* ahead_pool_ = nullptr;
++    // [ds-layers] the pool's step: slot_ rounded up, since the largest blob of a pack need not be a multiple of the
++    // kernels' word (GSQ-RCO IQ1_M: 9,863,370 bytes), and an expert that starts off a word faults in mul_mat_q
++    size_t pool_step() const { return (slot_ + 63) & ~(size_t) 63; }
+     Stage dstage_[kAheadDesc];
+     int64_t ahead_blob_issued_ = 0;
+     int64_t ahead_slot_owner_[kAheadBlobs] = {};
