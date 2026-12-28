@@ -1,0 +1,218 @@
+--- a/include/basalt/core/peer_experts.hpp
++++ b/include/basalt/core/peer_experts.hpp
+@@ -258,6 +258,8 @@
+     /// Read on the tier's owning thread, outside the decode loop.
+     SlotStats slot_stats() const;
+     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
++    double ms_down = 0, ms_comp = 0, ms_up = 0;       ///< [ds-timing] BASALT_PEER_TIMING=1: the card's own time per share: plan and activations in, experts, rows out
++    long n_timed = 0, rows_timed = 0;
+ 
+ private:
+     int device_ = -1;
+--- a/include/basalt/kernels/elementwise.hpp
++++ b/include/basalt/kernels/elementwise.hpp
+@@ -119,7 +119,7 @@
+ /// dst may be mapped host memory). A token with no row gets +0.0; with *count == 0 nothing is written. One row per token
+ /// crosses the link in place of one per routed entry.
+ void sum_rows_by_token_f32(const float* src, float* dst, const int32_t* tok, const float* w, const int32_t* count, int64_t n_tok,
+-                           int64_t width, void* stream);
++                           int64_t width, void* stream, bool half = false);
+ /// When `*val_ptr != 0` (device word), flushes prior writes to system scope and writes `*val_ptr` to `*dst` with
+ /// system-scope release ordering so another GPU's `wait_word(dst, ...)` observes every prior scatter without a host
+ /// round-trip.  When `*val_ptr == 0`, leaves `*dst` untouched.
+--- a/src/core/peer_experts_run.cpp
++++ b/src/core/peer_experts_run.cpp
+@@ -321,9 +321,11 @@
+     sum_rows_ = 0;
+     const int plan_words = dm.base_words + (sum_armed_ ? (int) cap : 0);
+     float* const sum_dst = sum_armed_ ? rows_map_ + (size_t) sum_row * (size_t) n_embd_ : nullptr;
++    // [ds-sum-half] BASALT_PEER_SUM_HALF=1: the summed rows are written as 16-bit floats (read back as such by the main card)
++    static const bool sum_half = [] { const char* v = std::getenv("BASALT_PEER_SUM_HALF"); return v && *v == '1'; }();
+     if (sum_armed_ && !sum_warm_) {   // as the layouts below: the kernel's module loads before anything waits on the word
+         basalt::kernels::sum_rows_by_token_f32(d_out_, sum_dst, dm.tok, (const float*) dm.vec_off, (const int32_t*) (go_map_ + 8), 1,
+-                                               n_embd_, s);
++                                               n_embd_, s, sum_half);
+         sum_warm_ = true;
+     }
+     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
+@@ -349,10 +351,28 @@
+     }
+     // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
+     // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
++    // [ds-timing] the last share's four marks are complete by now (its rows were joined): add them up, then mark this one
++    static const bool timing = [] { const char* v = std::getenv("BASALT_PEER_TIMING"); return v && *v == '1'; }();
++    static cudaEvent_t tev[4] = {nullptr, nullptr, nullptr, nullptr};
++    static bool tev_set = false;
++    if (timing) {
++        if (!tev[0]) for (auto& e : tev) cudaEventCreate(&e);
++        if (tev_set) {
++            float a = 0, b = 0, c = 0;
++            if (cudaEventElapsedTime(&a, tev[0], tev[1]) == cudaSuccess && cudaEventElapsedTime(&b, tev[1], tev[2]) == cudaSuccess &&
++                cudaEventElapsedTime(&c, tev[2], tev[3]) == cudaSuccess) {
++                ms_down += a; ms_comp += b; ms_up += c; ++n_timed; rows_timed += sum_rows_;
++            } else {
++                cudaGetLastError();
++            }
++        }
++    }
+     basalt::kernels::wait_word(go_map_, ++go_seq_, s);
++    if (timing) cudaEventRecord(tev[0], s);
+     if (tile_layer(L)) {
+         basalt::kernels::PdlScope peer_plain(false);
+         basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, plan_words, s);
++        if (timing) cudaEventRecord(tev[1], s);
+         tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
+     } else {
+         if (xq_off >= 0) {   // [ds-q8] the plan, then the main card's own q8_1 blocks: no 32-bit rows cross the link
+@@ -362,20 +382,23 @@
+         } else {
+             basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, plan_words, s, lead_fm_);
+         }
++        if (timing) cudaEventRecord(tev[1], s);
+         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+         const int64_t eff_groups = std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_));
+         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
+                                                d_out_, s, std::min(cap, std::max<int64_t>(1, eff_groups)));
+         basalt::kernels::native_grouped_set_dependents(dep_prev);
+     }
++    if (timing) cudaEventRecord(tev[2], s);
+     if (sum_armed_)
+-        basalt::kernels::sum_rows_by_token_f32(d_out_, sum_dst, dm.tok, (const float*) dm.vec_off, dm.count + 1, n_tok, n_embd_, s);
++        basalt::kernels::sum_rows_by_token_f32(d_out_, sum_dst, dm.tok, (const float*) dm.vec_off, dm.count + 1, n_tok, n_embd_, s, sum_half);
+     else
+         basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
+                                           dm.count + 1);
+     if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
+         basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+     }
++    if (timing) { cudaEventRecord(tev[3], s); tev_set = true; }
+     armed_ = queued_ = true;
+     armed_tok_ = n_tok;
+     armed_k_ = k;
+--- a/src/core/tier_reports.cpp
++++ b/src/core/tier_reports.cpp
+@@ -88,6 +88,9 @@
+         }
+     if (const core::PeerExperts* pe = peer(); pe && pe->ms_wait > 0)
+         basalt::log::info(s_.area.c_str(), "TIER %s: tier split, the host waited %.1f ms for the second card after the CPU's share", tag, pe->ms_wait);
++    if (const core::PeerExperts* pe = peer(); pe && pe->n_timed > 0)
++        basalt::log::info(s_.area.c_str(), "TIER %s: second card's own time over %ld shares (%ld rows): in %.1f ms, experts %.1f ms, rows out %.1f ms", tag,
++                          pe->n_timed, pe->rows_timed, pe->ms_down, pe->ms_comp, pe->ms_up);
+     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
+         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
+         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
+--- a/src/kernels/cuda/elementwise.cu
++++ b/src/kernels/cuda/elementwise.cu
+@@ -313,8 +313,9 @@
+     check_launch("scatter_rows_f32");
+ }
+ namespace {
++struct Half4 { __half x, y, z, w; };
+ __global__ void sum_rows_by_token_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ tok,
+-                                         const float* __restrict__ w, const int32_t* __restrict__ count, int64_t w4) {
++                                         const float* __restrict__ w, const int32_t* __restrict__ count, int64_t w4, int half) {
+     const int32_t n = *count;
+     if (n <= 0) return;
+     const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+@@ -330,11 +331,17 @@
+         a.z += s * v.z;
+         a.w += s * v.w;
+     }
+-    dst[(int64_t) t * w4 + c] = a;
++    if (half) {   // [ds-sum-half] BASALT_PEER_SUM_HALF=1: the sum leaves the card as 16-bit floats, half the bytes up the link
++        Half4 h;
++        h.x = __float2half(a.x); h.y = __float2half(a.y); h.z = __float2half(a.z); h.w = __float2half(a.w);
++        ((Half4*) dst)[(int64_t) t * w4 + c] = h;
++    } else {
++        dst[(int64_t) t * w4 + c] = a;
++    }
+ }
+ }  // namespace
+ void sum_rows_by_token_f32(const float* src, float* dst, const int32_t* tok, const float* w, const int32_t* count, int64_t n_tok,
+-                           int64_t width, void* stream) {
++                           int64_t width, void* stream, bool half) {
+     if (n_tok <= 0) return;
+     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+         basalt::log::error("basalt", "sum_rows_by_token_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
+@@ -342,7 +349,7 @@
+     }
+     const int64_t w4 = width / 4;
+     sum_rows_by_token_kernel<<<dim3((unsigned) ((w4 + 127) / 128), (unsigned) n_tok), 128, 0, (cudaStream_t) stream>>>(
+-        (const float4*) src, (float4*) dst, tok, w, count, w4);
++        (const float4*) src, (float4*) dst, tok, w, count, w4, half ? 1 : 0);
+     check_launch("sum_rows_by_token_f32");
+ }
+ void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
+--- a/src/models/deepseek41/ops.cu
++++ b/src/models/deepseek41/ops.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/kernels/q8_1_finite.hpp"
+ #include "basalt/models/deepseek41/kernels.hpp"
+ 
++#include <cstdlib>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ 
+@@ -32,7 +33,7 @@
+     out[i] = s;
+ }
+ 
+-__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, const float* add2) {
++__global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, const float* add2, int half2) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     float v[8];
+@@ -42,11 +43,11 @@
+ #pragma unroll
+     for (int k = 0; k < 8; ++k)
+         if (k < n_rows) s += w[k] * v[k];
+-    if (add2) s += add2[i];   // a second card's weighted sum of its own rows
++    if (add2) s += half2 ? __half2float(((const __half*) add2)[i]) : add2[i];   // a second card's weighted sum of its own rows ([ds-sum-half]: as 16-bit floats)
+     out[i] = add ? s + add[i] : s;
+ }
+ 
+-__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, const float* add2) {
++__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add, const float* add2, int half2) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     const int t = blockIdx.y;
+@@ -57,7 +58,7 @@
+ #pragma unroll
+     for (int k = 0; k < 8; ++k)
+         if (k < n_rows) s += w[t * n_rows + k] * v[k];
+-    if (add2) s += add2[(size_t) t * n + i];
++    if (add2) s += half2 ? __half2float(((const __half*) add2)[(size_t) t * n + i]) : add2[(size_t) t * n + i];
+     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
+ }
+ 
+@@ -189,6 +190,12 @@
+ 
+ }  // namespace
+ 
++// [ds-sum-half] BASALT_PEER_SUM_HALF=1: the second card's summed rows (add2) arrive as 16-bit floats
++static bool sum_half() {
++    static const bool h = [] { const char* v = std::getenv("BASALT_PEER_SUM_HALF"); return v && *v == '1'; }();
++    return h;
++}
++
+ size_t argmax_workspace_bytes() { return (size_t) kArgmaxBatch * sizeof(ArgmaxWs); }
+ 
+ void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
+@@ -197,7 +204,7 @@
+ 
+ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
+                          void* stream, const float* add, const float* add2) {
+-    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, add2);
++    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, add2, sum_half() ? 1 : 0);
+ }
+ 
+ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
+@@ -261,7 +268,7 @@
+ 
+ void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
+                            const float* add, const float* add2) {
+-    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, add2);
++    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add, add2, sum_half() ? 1 : 0);
+ }
+ 
+ void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {

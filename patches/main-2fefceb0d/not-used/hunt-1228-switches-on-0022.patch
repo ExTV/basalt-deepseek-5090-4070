@@ -1,0 +1,250 @@
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/include/basalt/core/peer_experts.hpp basalt-ds-1234/include/basalt/core/peer_experts.hpp
+--- basalt-ds-1233/include/basalt/core/peer_experts.hpp	2026-12-28 20:23:28.212730882 +0300
++++ basalt-ds-1234/include/basalt/core/peer_experts.hpp	2026-12-28 22:09:02.729807417 +0300
+@@ -110,6 +110,11 @@
+     bool summed() const { return sum_armed_ && sum_rows_ > 0; }
+     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
+     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
++    /// [ds-early-x] The armed share's activation blocks are staged: it may copy them before its plan is written.
++    void rows_ready() {
++        if (armed_early()) *(volatile uint32_t*) (go_ + 1) = go_seq_;
++    }
++    bool armed_early() const { return early_armed_ && go_ != nullptr; }
+     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
+     bool open_scratch(int n, uint64_t bytes, std::string& err);
+     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
+@@ -313,6 +318,7 @@
+     const float* x_map_ = nullptr;                    ///< addresses them
+     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
+     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
++    bool early_armed_ = false;                        ///< [ds-early-x] the last arm queued its blocks behind the second word
+     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
+     bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
+     bool armed_ = false;                              ///< a share waits for its plan
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/core/expert_tier_lookup.cpp basalt-ds-1234/src/core/expert_tier_lookup.cpp
+--- basalt-ds-1233/src/core/expert_tier_lookup.cpp	2026-12-28 20:23:28.204015864 +0300
++++ basalt-ds-1234/src/core/expert_tier_lookup.cpp	2026-12-28 21:33:02.874809827 +0300
+@@ -876,7 +876,9 @@
+     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
+     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
+     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
+-    int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
++    // [ds-policy] BASALT_TIER_BUS_SHARE=0.15..0.9: a fixed bus share, not the learned one
++    static const float bus_fixed = [] { const char* v = std::getenv("BASALT_TIER_BUS_SHARE"); return v && *v ? (float) std::atof(v) : 0.0f; }();
++    int left = core::policy::adaptive_bus_count(np, nf, bus_fixed > 0.0f ? bus_fixed : bus_share_[regime].load(std::memory_order_relaxed));
+     // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
+     // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
+     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+@@ -1035,16 +1037,18 @@
+     static const bool late_fast = [] { const char* v = std::getenv("BASALT_TIER_LATE_FAST"); return v && *v == '1'; }();
+     if ((reads_.is_open() || (hot_layers_ > 0 && !late_fast)) && (!hot_promote || layer >= hot_layers_) && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
+     if (move_to_peer(layer, lk.experts[i], lk.host[i])) return;
++    // [ds-policy] BASALT_TIER_PROMOTE_HOMES=0: a promotion takes a copy slot only, never a home's
++    static const bool promote_homes = [] { const char* v = std::getenv("BASALT_TIER_PROMOTE_HOMES"); return !(v && *v == '0'); }();
+     if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
+         uint64_t best = 0;
+         const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
+-        const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
++        const int32_t vs = oldest_slot(layer, promote_homes, best, need);
+         if (vs < 0 || best == tick_) return;
+         const int32_t vo = owner_[(size_t) vs];
+         const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+         if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
+     }
+-    claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
++    claim(layer, lk.experts[i], lk.host[i], copy_stream_, promote_homes, /*whole=*/false, /*later=*/true);
+ }
+ 
+ }  // namespace basalt::core
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/core/peer_experts_run.cpp basalt-ds-1234/src/core/peer_experts_run.cpp
+--- basalt-ds-1233/src/core/peer_experts_run.cpp	2026-12-28 20:23:28.215135755 +0300
++++ basalt-ds-1234/src/core/peer_experts_run.cpp	2026-12-28 22:09:13.198265207 +0300
+@@ -285,6 +285,7 @@
+                       std::string& err, const float* sum_w, int64_t sum_row, int64_t xq_off) {
+     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
+     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
++    early_armed_ = false;
+     sum_armed_ = false;
+     sum_rows_ = 0;
+     scratch_used_ = 0;
+@@ -361,12 +362,24 @@
+             float a = 0, b = 0, c = 0;
+             if (cudaEventElapsedTime(&a, tev[0], tev[1]) == cudaSuccess && cudaEventElapsedTime(&b, tev[1], tev[2]) == cudaSuccess &&
+                 cudaEventElapsedTime(&c, tev[2], tev[3]) == cudaSuccess) {
+-                ms_down += a; ms_comp += b; ms_up += c; ++n_timed; rows_timed += sum_rows_;
++                ms_down += a; ms_comp += b; ms_up += c; ++n_timed;
+             } else {
+                 cudaGetLastError();
+             }
+         }
+     }
++    // [ds-early-x] BASALT_PEER_EARLY_X=1 with the q8_1 blocks (BASALT_PEER_Q8_ROWS): the blocks cross the link behind a
++    // word of their own, which the host writes as soon as the layer's ids are visible (the blocks are staged before
++    // them), so the copy runs while the host still looks the experts up and writes the plan; raise() writes that word
++    // too, so a share never waits on it alone
++    static const bool early_x = [] { const char* v = std::getenv("BASALT_PEER_EARLY_X"); return v && *v == '1'; }();
++    const bool early = early_x && xq_off >= 0 && !tile_layer(L);
++    early_armed_ = early;
++    if (early) {
++        basalt::kernels::wait_word(go_map_ + 1, go_seq_ + 1, s);
++        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, (const uint8_t*) x_map_ + xq_off, d_q8_,
++                                                 (int) (n_tok * (n_embd_ / 32) * 9), s, lead_fm_);
++    }
+     basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+     if (timing) cudaEventRecord(tev[0], s);
+     if (tile_layer(L)) {
+@@ -377,8 +390,9 @@
+     } else {
+         if (xq_off >= 0) {   // [ds-q8] the plan, then the main card's own q8_1 blocks: no 32-bit rows cross the link
+             basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, plan_words, s, lead_fm_);
+-            basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, (const uint8_t*) x_map_ + xq_off, d_q8_,
+-                                                     (int) (n_tok * (n_embd_ / 32) * 9), s, lead_fm_);
++            if (!early)
++                basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, (const uint8_t*) x_map_ + xq_off, d_q8_,
++                                                         (int) (n_tok * (n_embd_ / 32) * 9), s, lead_fm_);
+         } else {
+             basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, plan_words, s, lead_fm_);
+         }
+@@ -411,7 +425,7 @@
+     int groups = 0, rows = 0;
+     const int64_t cap = armed_tok_ * armed_k_;
+     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
+-    if (sum_armed_) sum_rows_ = rows;
++    if (sum_armed_) { sum_rows_ = rows; rows_timed += rows; }
+     if (ok && sum_armed_ && scratch_used_ > 0) {
+         err = "peer experts: BASALT_PEER_SUM_ROWS does not cover experts fetched to the second card";
+         ok = false;
+@@ -449,6 +463,7 @@
+         return true;
+     }
+     std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
++    *(volatile uint32_t*) (go_ + 1) = go_seq_;   // [ds-early-x] (a share that was not told earlier)
+     *(volatile uint32_t*) go_ = go_seq_;
+     return ok;
+ }
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/kernels/cuda/elementwise.cu basalt-ds-1234/src/kernels/cuda/elementwise.cu
+--- basalt-ds-1233/src/kernels/cuda/elementwise.cu	2026-12-28 20:23:28.217232728 +0300
++++ basalt-ds-1234/src/kernels/cuda/elementwise.cu	2026-12-28 21:33:02.875379804 +0300
+@@ -313,7 +313,7 @@
+     check_launch("scatter_rows_f32");
+ }
+ namespace {
+-struct Half4 { __half x, y, z, w; };
++struct alignas(8) Half4 { __half x, y, z, w; };   // one 64-bit store, not four 16-bit ones
+ __global__ void sum_rows_by_token_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ tok,
+                                          const float* __restrict__ w, const int32_t* __restrict__ count, int64_t w4, int half) {
+     const int32_t n = *count;
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/models/deepseek41/model.cpp basalt-ds-1234/src/models/deepseek41/model.cpp
+--- basalt-ds-1233/src/models/deepseek41/model.cpp	2026-12-28 20:58:25.002719235 +0300
++++ basalt-ds-1234/src/models/deepseek41/model.cpp	2026-12-28 21:33:02.873326311 +0300
+@@ -203,7 +203,10 @@
+                 basalt::log::info("basalt deepseek41", "Engram rows from %s (%.1f GiB)", f,
+                                   (double) bytes / 1073741824.0);
+             }
+-            if (!engram_->open(path, offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
++            // [ds-inflight] BASALT_DS41_ENGRAM_INFLIGHT=N (64-4096): reads in flight on the Engram rows (256 without)
++            int inflight = 256;
++            if (const char* v = std::getenv("BASALT_DS41_ENGRAM_INFLIGHT"); v && std::atoi(v) >= 64 && std::atoi(v) <= 4096) inflight = std::atoi(v);
++            if (!engram_->open(path, offset, e.rows, inflight, cache_rows, err, e.row_bytes)) return false;
+         }
+     }
+     return true;
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/models/deepseek41/ops_kernels_routed.cpp basalt-ds-1234/src/models/deepseek41/ops_kernels_routed.cpp
+--- basalt-ds-1233/src/models/deepseek41/ops_kernels_routed.cpp	2026-12-28 20:23:28.157996227 +0300
++++ basalt-ds-1234/src/models/deepseek41/ops_kernels_routed.cpp	2026-12-28 22:09:02.730917573 +0300
+@@ -44,6 +44,7 @@
+         armed.peer = peer;
+     }
+     await_ids(st, T * K);
++    if (peer) peer->rows_ready();   // [ds-early-x] the ids follow the staged rows
+     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
+     int32_t uniq[core::ExpertTier::kMaxK];
+     int nu = 0;
+@@ -408,6 +409,7 @@
+     }
+     if (shared_out) await_ids(st, K);
+     else core::window_sync::host_sync(st);
++    if (peer) peer->rows_ready();   // [ds-early-x]
+     core::ExpertTier::Lookup lk;
+     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+     const int n_fetched = tier_->fetch(tl, lk);
+@@ -652,7 +654,9 @@
+     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+     jw.raise();
+     tier_->mark_gap(st);
+-    tier_->pump(-1, 3);
++    // [ds-policy] BASALT_TIER_PUMP=N (0-8): promotions started after a layer (3 without)
++    static const int pump_n = [] { const char* v = std::getenv("BASALT_TIER_PUMP"); return v && *v >= '0' && *v <= '8' ? *v - '0' : 3; }();
++    if (pump_n > 0) tier_->pump(-1, pump_n);
+     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
+     sc_->ids_read = false;
+     return overlap_ok;
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/models/deepseek41/prefill.cpp basalt-ds-1234/src/models/deepseek41/prefill.cpp
+--- basalt-ds-1233/src/models/deepseek41/prefill.cpp	2026-12-28 20:58:25.009719268 +0300
++++ basalt-ds-1234/src/models/deepseek41/prefill.cpp	2026-12-28 21:33:02.845631636 +0300
+@@ -748,8 +748,11 @@
+         const int yl = skip_layer();
+         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
+         const int n_run = cut == T ? yl + 1 : g_.n_layers;
++        // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
++        // attention has written the cache, the chunk is done. A dump still gets all of it.
++        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+         {
+-            std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
++            std::vector<int> layer_tokens((size_t) n_ffn);
+             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
+             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
+@@ -847,7 +850,7 @@
+             const int r0 = yl > 0 && il > yl ? cut : 0;
+             const int r1 = yl > 0 && il >= yl ? cut : 0;
+             const int Ta = T - r0, Tf = T - r1;
+-            if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
++            if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
+             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+             // attention sublayer
+             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
+@@ -864,7 +867,7 @@
+             if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+                 return fail(err);
+             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+-            if (Tf > 0) {
++            if (Tf > 0 && il < n_ffn) {
+                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
+                 hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
+ 
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/models/deepseek41/prefill_plan.hpp basalt-ds-1234/src/models/deepseek41/prefill_plan.hpp
+--- basalt-ds-1233/src/models/deepseek41/prefill_plan.hpp	2026-12-28 20:23:28.182726348 +0300
++++ basalt-ds-1234/src/models/deepseek41/prefill_plan.hpp	2026-12-28 21:33:02.875652993 +0300
+@@ -37,7 +37,7 @@
+ // [ds-short-chunk] BASALT_DS41_SHORT_CHUNK=2048: a short read plans one chunk of that many tokens (and the tier keeps
+ // that workspace free beside the homes), so a 1,025-2,048-token read is not two chunks
+ inline int short_chunk() {
+-    static const int c = [] { const char* v = std::getenv("BASALT_DS41_SHORT_CHUNK"); return v && std::atoi(v) == 2048 ? 2048 : kShortChunk; }();
++    static const int c = [] { const char* v = std::getenv("BASALT_DS41_SHORT_CHUNK"); return v && (std::atoi(v) == 2048 || std::atoi(v) == 1) ? 2048 : kShortChunk; }();
+     return c;
+ }
+ constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
+diff -ruN -x build -x bin -x .git -x .venv -x __pycache__ -x '*.pyc' -x '*.orig' -x ds41_kbench.cpp -x ds41_dbench.cpp -x tests_prefill_cpu.cmake basalt-ds-1233/src/platform/memory_advise.cpp basalt-ds-1234/src/platform/memory_advise.cpp
+--- basalt-ds-1233/src/platform/memory_advise.cpp	2026-12-28 20:23:28.043344437 +0300
++++ basalt-ds-1234/src/platform/memory_advise.cpp	2026-12-28 21:33:02.873038134 +0300
+@@ -3,6 +3,7 @@
+ // allocations, the page size.
+ #include "memory_internal.hpp"
+ #if defined(_WIN32)
++#include <cstdlib>
+ #include <psapi.h>   // K32QueryWorkingSetEx
+ #endif
+ 
+@@ -385,7 +386,10 @@
+     if (p == nullptr || bytes < huge) return r;
+     r.requested = bytes & ~(huge - 1);
+     if (thp.enabled == "never") return r;
+-    if (!thp.stalls) {
++    // [ds-thp] BASALT_THP_FORCE=1: every request takes MADV_HUGEPAGE whatever the free 2 MiB blocks say (the faults may
++    // then stall in compaction at the start; decode reads the RAM tier from huge pages)
++    static const bool thp_force = [] { const char* v = std::getenv("BASALT_THP_FORCE"); return v && *v == '1'; }();
++    if (!thp.stalls || thp_force) {
+         if (madvise(p, (size_t) bytes, MADV_HUGEPAGE) == 0) {
+             r.granted = r.requested;
+             r.madvise_ok = true;

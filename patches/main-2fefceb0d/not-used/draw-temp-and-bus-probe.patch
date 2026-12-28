@@ -1,0 +1,68 @@
+--- a/include/basalt/core/tier_policy.hpp
++++ b/include/basalt/core/tier_policy.hpp
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cmath>
+ #include <cstdint>
+ #include <vector>
+@@ -562,7 +563,11 @@
+     // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
+     // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
+     int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
+-    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
++    // [ds-bus-probe] BASALT_TIER_BUS_PROBE=N: at the floor the forced probe fetch goes out once in N such windows, not
++    // in every one; the share still recovers through those probes
++    static const int probe_every = [] { const char* v = std::getenv("BASALT_TIER_BUS_PROBE"); return v && *v ? std::max(1, std::atoi(v)) : 1; }();
++    static uint32_t probe_tick = 0;
++    if (want_bus == 0 && pinned > 0 && m >= 2 && (probe_every <= 1 || ++probe_tick % (uint32_t) probe_every == 0)) want_bus = 1;
+     const int cpu = std::max(file, m - want_bus);
+     const int n = m - cpu;
+     return n < 0 ? 0 : n > pinned ? pinned : n;
+--- a/src/models/deepseek41/session_decode.cpp
++++ b/src/models/deepseek41/session_decode.cpp
+@@ -1,8 +1,24 @@
+ // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
+ #include "models/deepseek41/session_internal.hpp"
+ 
++#include <cstdlib>
++
+ namespace basalt::models::deepseek41 {
+ 
++namespace {
++// [ds-draw] BASALT_DS41_DRAW_TEMP=X scales the temperature the drafter draws its drafts at. The verifier keeps a draft
++// with min(1, p / q) and draws from the residual otherwise, which is exact for any proposal q, so this only moves the
++// share of drafts accepted.
++float draw_temp_scale() {
++    static const float v = [] {
++        const char* e = std::getenv("BASALT_DS41_DRAW_TEMP");
++        const float x = e && *e ? std::strtof(e, nullptr) : 1.0f;
++        return x >= 0.05f && x <= 4.0f ? x : 1.0f;
++    }();
++    return v;
++}
++}  // namespace
++
+ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+     holding_ = false;   // drafts a batch left unread are another round's
+@@ -16,7 +32,7 @@
+         dm.seed = sampling_.seed;
+         dm.top_k = sampling_.top_k;
+         dm.min_keep = sampling_.min_keep;
+-        dm.temperature = sampling_.temperature;
++        dm.temperature = sampling_.temperature * draw_temp_scale();
+         dm.top_p = sampling_.top_p;
+         dm.min_p = sampling_.min_p;
+     }
+@@ -77,7 +93,7 @@
+             dm.seed = s->sampling_.seed;
+             dm.top_k = s->sampling_.top_k;
+             dm.min_keep = s->sampling_.min_keep;
+-            dm.temperature = s->sampling_.temperature;
++            dm.temperature = s->sampling_.temperature * draw_temp_scale();
+             dm.top_p = s->sampling_.top_p;
+             dm.min_p = s->sampling_.min_p;
+         }

@@ -1,21 +1,22 @@
 # basalt-deepseek-5090-4070
 
-> Patches for the [Basalt](https://github.com/jesdga95/basalt) engine that make DeepSeek V4.1 Flash (763B, 1-bit quant) read long prompts 2.7x to 3.1x faster and decode 1.7x to 1.9x faster on an RTX 5090 with a second, slower card.
+> Patches for the [Basalt](https://github.com/jesdga95/basalt) engine that make DeepSeek V4.1 Flash (763B, 1-bit quant) read long prompts 2.7x to 3.1x faster and decode 1.9x to 2.2x faster on an RTX 5090 with a second, slower card.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/comparison-dark.svg">
-    <img src="docs/comparison-light.svg" alt="Basalt with all the patches against Basalt as it ships, on the same PC with the same model file: decode 135 vs 71 tokens per second on code, 101 vs 57 on prose and 136 vs 71 on JSON, 105 vs 61 inside a 103K-token chat, a 103K-token prompt in 19.5 vs 52.6 seconds, 236K in 39.4 vs 122.7, the next turn in a 103K chat after 0.5 vs 1.1 seconds, needle test 10 of 10 on both, tool-call probe 20 of 20 on both">
+    <img src="docs/comparison-light.svg" alt="Basalt with the patches, now and on 2026-12-26, against Basalt as it ships, on the same PC: decode 158 and 135 vs 71 tokens per second on code, 108 and 101 vs 57 on prose, 148 and 136 vs 71 on JSON, 129 and 105 vs 61 inside a 103K-token chat, a 103K-token prompt in 19.7 and 19.5 vs 52.6 seconds, 236K in 39.0 and 39.4 vs 122.7, the next turn in a 103K chat after 0.4 and 0.5 vs 1.1 seconds, needle test 10 of 10 on all three, tool-call probe 20 of 20 on all three">
   </picture>
 </p>
 
-- **Long prompts:** 103K tokens in 19.5 s instead of 52.6 s, 236K in 39.4 s instead of 122.7 s.
-- **Decode:** 135 tok/s on code instead of 71, 101 on prose instead of 57, 136 on JSON instead of 71.
+- **Long prompts:** 103K tokens in 19.7 s instead of 52.6 s, 236K in 39.0 s instead of 122.7 s.
+- **Decode:** 158 tok/s on code instead of 71, 108 on prose instead of 57, 148 on JSON instead of 71.
+- **No expert on the SSD:** with 96 GB of RAM every expert is on a card or in RAM, so decode and long prompts never read the drive for experts.
 - **SSD:** 26 GiB read during a 103K prompt instead of 160 GiB (measured with the first four patches).
-- **Second card:** its whole VRAM holds experts (14.2 GiB) without its slow slot holding prompts back.
+- **Second card:** its whole VRAM holds experts without its slow slot holding prompts back, and its gate/up expert kernel is 1.7x faster on a 40-series card.
 - **Opt-in:** every patch is off until its environment variable is set; without them the build behaves as upstream.
 - **Same answers:** the first four patches change where experts live, not what is computed. The later ones that round or reorder sums say so, with the check that was run.
-- **Model pack:** the chart is measured on ISTA-DASLab's GSQ-RCO IQ1_M pack. The pack served now is Unsloth's UD-IQ1_S with huihui-ai's abliterated layers; its numbers are in [The model pack](#the-model-pack-unsloth-ud-iq1_s).
+- **Model pack:** the newest bars are measured on Unsloth's UD-IQ1_S with huihui-ai's abliterated layers, the pack served now. Upstream and the 2026-12-26 bars are on ISTA-DASLab's GSQ-RCO IQ1_M; how the two packs compare on one engine is in [The model pack](#the-model-pack-unsloth-ud-iq1_s).
 
 ## Quick start
 
@@ -27,11 +28,15 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek41 -D
 cmake --build build
 BASALT_TIER_HOT_LAYERS=20 BASALT_PEER_HALF_ROWS=1 BASALT_PEER_SUM_ROWS=1 BASALT_POOL_TASKS=16 \
 BASALT_DS41_EMBED_THREADS=8 BASALT_TIER_FILE_CACHED=1 BASALT_PEER_Q8_ROWS=1 BASALT_TIER_KEEP_COPIES=1 \
+BASALT_TIER_HOT_PROMOTE=1 BASALT_DS41_SHORT_CHUNK=2048 BASALT_DS41_VISION_ROOM_MIB=0 BASALT_TIER_HOT_RAM_BYTES=1 \
+BASALT_TIER_LATE_FAST=1 BASALT_PEER_SUM_HALF=1 BASALT_TIER_EXT_COLD=12 \
   ./bin/basalt serve --config /path/to/basalt-deepseek-5090-4070/configs/deepseek41-udiq1s-5090-4070.json
 ```
 
 - `-DPEER_ADA=ON` builds the helper-card kernels for a 40-series card. Leave it out when both cards are 50-series.
 - Set `"model"` and `"expert-profile-save"` in the config to your own paths first.
+- Every switch is explained in [Current base](#current-base-main--2fefceb0d). `BASALT_PEER_HALF_ROWS` and `BASALT_PEER_SUM_HALF` round the helper card's rows to 16 bits; leave them out for unrounded sums.
+- `BASALT_TIER_LATE_FAST` and `BASALT_TIER_EXT_COLD` assume RAM holds every expert the cards do not. Check the start line for `file 0`; with experts left on the SSD, drop both.
 - The flags above are the ones this build used; everything else about building and the Python side is in Basalt's own README.
 - For `BASALT_DS41_ENGRAM_FILE`, see [The n-gram table file](#the-n-gram-table-file).
 - The first five patches also exist for the older commit `c6178c9c7`: `./apply.sh /path/to/basalt` with the files in `patches/`.
@@ -39,7 +44,7 @@ BASALT_DS41_EMBED_THREADS=8 BASALT_TIER_FILE_CACHED=1 BASALT_PEER_Q8_ROWS=1 BASA
 ## Who this is for
 
 - You run DeepSeek V4.1 Flash on Basalt, in `gpu-mode: peer` (main card plus a helper card) or on one card.
-- Part of the model's experts does not fit in VRAM + RAM and is read from the SSD.
+- The model's experts do not fit in VRAM, so most live in RAM and, on smaller machines, on the SSD.
 - Tested on exactly one machine:
 
 | part | |
@@ -48,7 +53,7 @@ BASALT_DS41_EMBED_THREADS=8 BASALT_TIER_FILE_CACHED=1 BASALT_PEER_Q8_ROWS=1 BASA
 | helper card | RTX 4070 Ti SUPER, 16 GB, in a PCIe 3.0 x1 chipset slot |
 | RAM | 96 GB DDR5-6000 |
 | drive | WD SN740 2 TB NVMe, btrfs |
-| model | DeepSeek V4.1 Flash 1214, 524,288-token context. Measured on two packs: ISTA-DASLab GSQ-RCO IQ1_M (224 GiB, the chart and every table but the last section's) and Unsloth UD-IQ1_S (226 GiB, served now) |
+| model | DeepSeek V4.1 Flash 1214, 524,288-token context. Measured on two packs: ISTA-DASLab GSQ-RCO IQ1_M (224 GiB, the older bars of the chart and the tables in Measured) and Unsloth UD-IQ1_S (226 GiB, served now, the chart's newest bars) |
 | engine | Basalt main @ `2fefceb0d` with everything in `patches/main-2fefceb0d/`. The first tables were measured on `076ecfb59` and `c6178c9c7`; the same patches tied on all three |
 
 Other card pairs and RAM sizes should work, but nothing else was measured.
@@ -206,7 +211,7 @@ What is left in a 16,384-token chunk (about 2.1 s): attention 0.7 s, experts 1.0
 
 ## Current base: main @ `2fefceb0d`
 
-`patches/main-2fefceb0d/` holds the same work on a later Basalt commit, plus a second and third round (2026-12-26). The chart's patched side was measured on it; the tables in [Measured](#measured) were not re-measured.
+`patches/main-2fefceb0d/` holds the same work on a later Basalt commit, plus the later rounds (2026-12-26 to 12-28). Both patched bars of the chart were measured on it; the tables in [Measured](#measured) were not re-measured.
 
 ```bash
 git clone https://github.com/jesdga95/basalt && cd basalt
@@ -222,8 +227,14 @@ cmake --build build
 | `0001-0005-ds-layers-on-main-2fefceb0d` | The five patches above as one diff on this base. |
 | `0006-0012-decode-and-prompt-switches` | Four switches (table below), upstream's learned-profile commits `311a246a5` and `68d7752f4`, counters printed at a clean stop, and a serve fix: tool-call ids carry a step mark, and one assistant message holding several steps' calls is split back into steps, so a client that merges tool turns no longer forces a re-read of the chat. |
 | `0013-0014-peer-q8-rows-and-keep-copies` | Two more switches (last two rows below). |
-| `0015-second-card-count-by-bytes` | With the placement switch, the helper card's expert count is cut to the bytes it was planned for. Without it a pack whose later layers hold larger experts (Unsloth's UD quants) fails to start unless `peer-reserve-mib` is raised. On UD-IQ1_S: 94 experts a layer on the 4070 with the default reserve, 98 with `peer-reserve-mib 0`; decode, the 103K and 236K prompts, the needle test and the tool-call probe as before. The count is only ever lowered, never raised. |
-| `not-used/` | Built, measured and rejected: uneven copy slots per layer (+1-2%, noise), a second n-gram reader thread (slower: the drive is the cap). |
+| `0015-second-card-count-by-bytes` | With the placement switch, the helper card's expert count is cut to the bytes it was planned for. Without it a pack whose later layers hold larger experts (Unsloth's UD quants) fails to start unless `peer-reserve-mib` is raised. On UD-IQ1_S: 94 experts a layer on the 4070 with the default reserve (600). Decode, the 103K and 236K prompts, the needle test and the tool-call probe as before. Do not set `peer-reserve-mib 0` to gain more: it gives 98 a layer but the helper card then has no room for its prompt buffers, and 2K-8K prompts slow down (2,472 tokens 3.62 s against 2.16 s, 8,326 tokens 4.85 s against 3.04 s). The count is only ever lowered, never raised. |
+| `0016-hot-layers-promote-on-repeat-miss` | `BASALT_TIER_HOT_PROMOTE=1`: layers kept off the SSD promote an expert to the main card on a repeat miss, as a tier without SSD experts does, instead of after 12 CPU uses. Placement only. Main-card share of lookups in layers 0-19 64% to 71%, CPU 28% to 22%; code +4%, JSON +7%, prose +2% (4 boots against 2). |
+| `0017-short-read-one-chunk` | `BASALT_DS41_SHORT_CHUNK=2048`: a prompt of 1,025-2,048 tokens runs as one chunk, not two. Cold 1,204 tokens 1.80 s to 1.31 s (4 boots); expert placement, decode and the other prompt sizes unchanged. |
+| `0018-late-layers-ram-by-bytes` | `BASALT_TIER_HOT_RAM_BYTES=1`: with the placement switch, the later layers' RAM places are counted in bytes instead of as the number of places the early layers gave up. On a pack whose later layers hold larger experts (Unsloth's UD quants) the old count left 8 experts a layer on the SSD at any `ram-reserve-mib`; now RAM holds every expert the cards do not. With nothing on the SSD the later layers keep the rules they have beside SSD experts, because upstream's rules for that case move experts to the helper card during decode, which on a x1 link halves generation speed. On UD-IQ1_S: code 128-136, prose 92-99, JSON 124-128 tok/s, no slow first round after a start; 103K 19.4 s, 236K 38.8 s, needle 10/10, tools 20/20. |
+| `0019-late-layers-fast-rules` | `BASALT_TIER_LATE_FAST=1`: once RAM holds every expert (0018), the later layers also copy a missed RAM expert to the main card over the bus and promote it on a repeat miss, as the early layers do. Still no expert moves to the helper card in decode. CPU share of the later layers' lookups 22% to 7-9%. Code 138-159, prose 100-110, JSON 140-150 tok/s against 110-136 / 89-99 / 115-128; prompts, needle and tool calls unchanged. |
+| `0020-peer-sum-half-and-timing` | `BASALT_PEER_SUM_HALF=1`: in decode the helper card returns its summed rows as 16-bit floats, half the bytes up its link. `BASALT_PEER_TIMING=1` prints the helper card's own time per share at a clean stop. Measured over 8,100 tokens on a x1 link: in 2.1 s, experts 6.3 s, rows out 4.8 s; with 16-bit rows 2.6 s out and the host's wait for the card 5.8-6.1 s to 4.4 s. Prose and JSON about +3%. It rounds: top token same 24 of 24, mean log-probability difference 0.34-0.41 against 0.50 between two starts without it. |
+| `0021-0022-ada-gu2-registers-and-uneven-copies` | Two changes, both bit-exact. **0021, no switch:** the gate/up expert kernel for 1-bit and 2-bit experts was held to three or four blocks per SM, which on a 40-series card (sm_89) makes it spill registers. Below sm_90 it now asks for two (`BASALT_GU2_ADA_BLOCKS` at build time). Kernel alone on a 4070 Ti SUPER, 12 IQ1_S experts: 146 to 85 microseconds with the same output hash; in decode the helper card's expert time fell from 9.4 to 7.7 s per run and the host's wait for it from 6.7 to 5.4 s; code 143 to 149 tok/s. 50-series cards are untouched. **0022, `BASALT_TIER_EXT_COLD=K`:** the main card's copy slots are no longer the same count in every layer: the later layers keep K a layer and the early layers, which have no helper card, get the rest (12 against 42 here, 27 each before). CPU share of lookups in layers 0-19 23.5% to 19%. K=12 over three starts: code 153-162, prose 108-112, JSON 146-159 tok/s against 146-158 / 105-109 / 145-154; K=6 and K=20 were no better; cold prompts unchanged. Measured as noise while experts were still on the SSD, so use it only with `file 0`. |
+| `not-used/` | Built, measured and rejected: uneven copy slots while experts were on the SSD (noise then; adopted as 0022 once none were), a second n-gram reader thread (slower: the drive is the cap), a draft temperature and a forced bus probe (no change), the CPU sharing prompt experts beside a helper card (no change on 190-8,326-token prompts, costs 6 experts a layer of RAM), and the 2026-12-28 round in `hunt-1228-switches-on-0022.patch` (see [Tried and dropped](#tried-and-dropped)). |
 
 | switch | what it does | measured |
 | --- | --- | --- |
@@ -233,10 +244,13 @@ cmake --build build
 | `BASALT_TIER_FILE_CACHED=1` | An SSD expert whose bytes are in the page cache is computed from the mapped pack, with no drive read. | 2,810 to 710 expert reads in one long run |
 | `BASALT_PEER_Q8_ROWS=1` | In decode the helper card copies the main card's 8-bit activation blocks instead of quantizing 32-bit rows itself: 5,760 instead of 20,480 bytes a token down its link. | wait for the helper card down 25% in two pairs of starts; decode +2 to 4% |
 | `BASALT_TIER_KEEP_COPIES=1` | A prompt of 2K-16K tokens gives up only the main-card expert copies its workspaces need instead of all of them. | cold 2,472 tokens 2.42 to 2.18 s, 4,644 tokens 2.78 to 2.56 s, 8,326 tokens 3.16 to 3.05 s |
+| `BASALT_DS41_VISION_ROOM_MIB=0` | The main card's fixed expert places no longer leave 1.5 GiB beside them for the image encoder, which borrows copy slots per picture either way. Costs about 240 flexible copy slots. | 38 fixed experts a layer on the 5090 instead of 32; at `ram-reserve-mib 800` 8 experts a layer on the SSD instead of 52 (about 4 GiB less RAM free). Decode and prompts unchanged; images read the same, also four at once after a 450K-token chat |
 
 - **Learned placement:** `"expert-profile-save": FILE` in the config (upstream's feature, included by 0006-0012) saves which experts your sessions use and places them at the next start. On the test prompts it was trained on: code 125-133, prose 99-105 tok/s against 115-124 / 98. On a workload it had not seen: 103 against 100.
 - **Output checks:** `SUM_ROWS` and `Q8_ROWS` change rounding. Next-token log-probabilities over 24 prompts moved no more than they do between two starts of one build (top token same 20-23 of 24 in both cases).
-- **Everything on, one start:** code 135-138, prose 105-107, JSON 135-144 tok/s; cold 103K 19.5 s, 236K 39.4 s; needle 10/10, tools 20/20. The decode figures include the learned placement, which was trained on those prompts.
+- **Everything through 0014 on, one start (GSQ-RCO IQ1_M pack):** code 135-138, prose 105-107, JSON 135-144 tok/s; cold 103K 19.5 s, 236K 39.4 s; needle 10/10, tools 20/20.
+- **Everything through 0022 on, one start (UD-IQ1_S pack, 2026-12-28):** code 152-165, prose 103-113, JSON 145-153 tok/s; cold 103K 19.7 s, 236K 39.0 s; 129-131 tok/s inside the 103K and 236K chats; needle 10/10, tools 20/20 (14 in one step). Placement line: `hot layers 0-19: main card 39, RAM 345 a layer; layers 20-39: main card 39, second card 94, RAM 251, file 0`.
+- Both sets of decode figures include the learned placement, which was trained on those prompts.
 
 ## The model pack: Unsloth UD-IQ1_S
 
@@ -311,7 +325,8 @@ Measured 2026-12-27, one start each, same engine, same switches, same copy of th
 | 800 | 50 | 8 GiB | 124 / 87 / 121 tok/s |
 | 0 | 0 | 2 GiB | 55 / 46 / 54 tok/s |
 
-- 800 is served. At 0 the machine runs out of RAM and decode halves: no experts on the SSD is not reachable with 96 GB.
+- This sweep is from before patches 0018 and 0019. The slow row at 0 was not RAM running out: with no expert on the SSD upstream's rules start moving experts to the helper card during decode, and on a x1 link that halves the speed. Patch 0018 keeps those moves off.
+- With 0018, `BASALT_DS41_VISION_ROOM_MIB=0` and `ram-reserve-mib 800`, 96 GB holds every expert (`file 0`, about 3 GiB of RAM left available) and decode is the fastest measured: see [Current base](#current-base-main--2fefceb0d).
 - One start per value, so differences of a few percent are noise.
 
 ## Other hardware
@@ -333,7 +348,7 @@ What changes with your parts:
 | helper card on a fast slot (x4 or wider) | measure long prompts with `BASALT_TIER_HOT_LAYERS` set and unset | patch 0002 keeps the helper out of layers 0-19 because its x1 slot here was the bottleneck; on a fast slot upstream's sharing may read prompts faster |
 | helper card on a fast slot | `BASALT_PEER_HALF_ROWS`, `BASALT_PEER_SUM_ROWS`, `BASALT_PEER_Q8_ROWS` stay safe to set | they cut traffic on the helper's link, so the gain shrinks as the link widens |
 | less RAM than 96 GB | keep `BASALT_TIER_HOT_LAYERS=20` | the engine lowers the count itself until the later layers keep enough RAM places, and prints the count it used |
-| more RAM (128 GB and up) | lower `ram-reserve-mib` until no expert is left on the SSD | the start line shows `file 0`; long prompts and decode then never touch the drive for experts |
+| more or less RAM than 96 GB | change `ram-reserve-mib` and read the start line | `file 0` means no expert is on the SSD, which is what `BASALT_TIER_LATE_FAST` and `BASALT_TIER_EXT_COLD` need. 96 GB reaches it with UD-IQ1_S at 800, leaving about 3 GiB available; with less RAM expect experts on the SSD and the 2026-12-27 speeds |
 | no helper card | drop `gpu`, `gpu-mode` and `peer-reserve-mib` from the config | patches 0001, 0003, 0004 and the non-`PEER` switches still apply |
 | another CPU | try `BASALT_POOL_TASKS` 8, 16, 24 and `BASALT_DS41_EMBED_THREADS` near half your cores | both were picked on a 20-core i7-14700K |
 | ext4 or XFS | skip `BASALT_DS41_ENGRAM_FILE` | it works around btrfs checksums |
@@ -342,7 +357,7 @@ What changes with your parts:
 How to tune it on your machine:
 
 1. Start with every switch and read the placement line (`hot layers 0-19: main card ..., RAM ...; layers 20-39: ... file N`).
-2. Check free memory with the model loaded (`free -g`). On this machine 8 GiB available was the best point and 2 GiB halved decode: raise `ram-reserve-mib` if you are near the low end, lower it if much more is free.
+2. Check free memory with the model loaded (`free -g`) and the `file N` figure of the start line. Lower `ram-reserve-mib` until it reads `file 0` if your RAM allows; this machine runs with about 3 GiB available. Start with the memory free: a start here with under 88 GiB available fell back to SSD experts and about 115 tok/s on code.
 3. If the start fails with `ExpertCache: ... but only ... GiB of VRAM is free`, set `peer-reserve-mib` in the config and raise it in steps of 300 from the default of 600. With patch 0015 this should not happen; if it does, please report it.
 4. Speeds are in the server log, one line per request: `tg=` is tokens generated and the figure after it is tok/s; `pp=` and the time after it are the prompt read.
 5. Stop the server with TERM to get the counters: where expert lookups were served (main card, helper card, CPU, link) and how long the main card waited for the helper. A long wait for the helper means its link is your limit; a high CPU share means RAM experts are.
@@ -356,12 +371,21 @@ How to tune it on your machine:
 - Quality checks run on the patched build: the needle test and the tool-call probe. No token-by-token comparison against upstream was made.
 - On the older base (`patches/` for `c6178c9c7`) patch 0002 asks the helper card for more than it has when a pack's later layers hold larger experts, as UD-IQ1_S and UD-IQ1_M do (`ExpertCache: ... 15.37 GiB, but only 15.06 GiB of VRAM is free`). The workaround there is a higher `peer-reserve-mib` (1300 for UD-IQ1_S). On `2fefceb0d` patch 0015 fixes it.
 - The patches need one expert size per layer. Packs with per-expert sizes (the STQ packs) are refused.
+- Known and not fixed in the applied set: `BASALT_PEER_TIMING=1` prints 0 rows in its summary; `BASALT_DS41_SHORT_CHUNK` accepts only the value 2048; the 16-bit rows of 0020 are not clamped at the largest 16-bit float (no such value was seen in the checks). Fixes for the first two sit in `not-used/hunt-1228-switches-on-0022.patch`.
 
 ## Tried and dropped
 
 - **32,768-token chunks:** the larger workspace leaves the 5090 14 experts a layer instead of 35, and the 103K read crashed (`staging prompt experts: an illegal memory access`). On upstream's placement it ran and lost (54.2 s against 51.9 s).
 - **1,024 n-gram reads in flight instead of 256:** no change.
 - **`gpu-mode: split` with the 4070:** refused at start, since Basalt builds only its helper kernels for 40-series cards.
+- **The 2026-12-28 round** (all against code 154 / prose 107 / JSON 146 tok/s on the 0001-0022 build; switches in `not-used/hunt-1228-switches-on-0022.patch`):
+  - No promotion of repeat misses to main-card homes: code 135.
+  - Half the bus-copy share: code 140. The CPU share falls but the bus is the cap.
+  - Forcing transparent huge pages, a CPU-tuned host build, the tier pump on or off: ties.
+  - IQ1_S grid rows by AVX2 gather on the CPU: slower on a P-core, far slower on an E-core.
+  - 512 or 1,024 n-gram reads in flight, and upstream's `3641b5e22` (no last-layer experts in a prompt): 103K in 19.2-19.3 s against 19.4 s, noise.
+  - The helper card copying its activations before its go word: its own in-time fell from 2.8 to 0.65 s, the host's wait for it did not move.
+- **The helper card on more layers:** `BASALT_TIER_HOT_LAYERS` 15 and 10 (the helper serving earlier layers too) lost: code 112 and 99-104 against 120-129 at 20.
 
 ## Porting to a newer Basalt
 
@@ -381,7 +405,7 @@ How to tune it on your machine:
 ## Project structure
 
 ```text
-patches/main-2fefceb0d/     the current set: the revert and 0001-0015 against Basalt main @ 2fefceb0d, with their own apply.sh
+patches/main-2fefceb0d/     the current set: the revert and 0001-0022 against Basalt main @ 2fefceb0d, with their own apply.sh
 patches/                    the first five patches against the older Basalt main @ c6178c9c7
 apply.sh                    applies those five
 configs/                    the measured configs, one per pack

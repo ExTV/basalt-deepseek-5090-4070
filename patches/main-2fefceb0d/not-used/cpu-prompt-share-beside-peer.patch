@@ -1,0 +1,15 @@
+--- a/src/models/deepseek41/prefill_plan.hpp
++++ b/src/models/deepseek41/prefill_plan.hpp
+@@ -439,8 +439,11 @@
+ 
+ // The layer split count alone cannot rule out a peer, even when this layer has no peer share.
+ // Zero configured workers selects the startup default. Calibration also checks the live pool size.
++// [ds-cpu-prompt] BASALT_DS41_PEER_CPU_PREFILL=1: a second card no longer rules it out; a layer with a peer share still
++// does (the caller's active_share test), so with BASALT_TIER_HOT_LAYERS it runs in the layers kept off the helper card
+ inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
+-    return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
++    static const bool beside_peer = [] { const char* v = std::getenv("BASALT_DS41_PEER_CPU_PREFILL"); return v && *v == '1'; }();
++    return cards == 1 && (!peer || beside_peer) && !has_stq && !reproducible && workers != 1;
+ }
+ 
+ struct CpuExpertRows {

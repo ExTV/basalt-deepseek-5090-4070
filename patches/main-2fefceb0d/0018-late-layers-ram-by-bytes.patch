@@ -1,0 +1,62 @@
+--- a/src/core/expert_tier.cpp
++++ b/src/core/expert_tier.cpp
+@@ -543,6 +543,20 @@
+                 }
+                 if (late_b > 0) hi.peer = (int) std::min<uint64_t>((uint64_t) hi.peer, (uint64_t) homes_.peer * all_b / late_b);
+                 hi.ram = (int) std::min<int64_t>(rest(n), off - hi.peer);
++                // [ds-ram-bytes] BASALT_TIER_HOT_RAM_BYTES=1: RAM was sized as ram_slots places of every layer (the plan
++                // keeps fewer when the cards home the rest). The hot layers take theirs at their own expert size, so
++                // where the later layers hold larger experts the bytes left are counted at the later layers' size.
++                static const bool ram_by_bytes = [] { const char* v = std::getenv("BASALT_TIER_HOT_RAM_BYTES"); return v && *v == '1'; }();
++                if (ram_by_bytes) {
++                    uint64_t all_r = 0, late_r = 0;
++                    for (int l = 0; l < n_layers_; ++l) {
++                        all_r += s_.layers[(size_t) l].blob_bytes;
++                        if (l >= n) late_r += s_.layers[(size_t) l].blob_bytes;
++                    }
++                    const uint64_t have = (uint64_t) std::max(homes_.ram, ram_slots) * all_r, hot = (uint64_t) off * (all_r - late_r);
++                    if (late_r > 0 && have > hot)
++                        hi.ram = (int) std::min<uint64_t>((have - hot) / late_r, (uint64_t) (off - hi.peer));
++                }
+                 hi.file = off - hi.peer - hi.ram;
+                 hot_lo_ = homes_;
+                 hot_lo_.peer = 0;
+@@ -738,6 +752,8 @@
+         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+     }
+     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
++    // [ds-ram-bytes] with hot layers the later layers keep the rules of a tier with file experts when RAM holds them all
++    if (hot_layers_ > 0 && uses_.empty()) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
+     // second stdout relay line (their own RAM/VRAM details still go to the engine log below)
+     if (!s_.shared_pool) {
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -848,7 +848,7 @@
+     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
+     // [ds-layers] a hot layer has no expert in the file, so none of its RAM places changes under a bus copy: it
+     // fetches as a tier without a file does
+-    const bool spilling = reads_.is_open() && layer >= hot_layers_;
++    const bool spilling = (reads_.is_open() || hot_layers_ > 0) && layer >= hot_layers_;   // [ds-ram-bytes] also when RAM holds every expert
+     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
+     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
+     // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
+@@ -1029,7 +1029,7 @@
+     // [ds-promote] BASALT_TIER_HOT_PROMOTE=1: a hot layer has no expert in the file, so it promotes on a repeat miss as a
+     // tier without a file does, not after kPromoteUses CPU uses
+     static const bool hot_promote = [] { const char* v = std::getenv("BASALT_TIER_HOT_PROMOTE"); return v && *v == '1'; }();
+-    if (reads_.is_open() && (!hot_promote || layer >= hot_layers_) && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
++    if ((reads_.is_open() || hot_layers_ > 0) && (!hot_promote || layer >= hot_layers_) && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
+     if (move_to_peer(layer, lk.experts[i], lk.host[i])) return;
+     if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
+         uint64_t best = 0;
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -931,6 +931,7 @@
+ 
+ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
+     if (homes_.peer == 0 || layer < peer_lo_ || spare_[(size_t) layer] < 0) return false;
++    if (hot_layers_ > 0 && !reads_.is_open()) return false;   // [ds-ram-bytes] as with file experts: no expert moves to the second card in decode
+     uint64_t oldest = ~0ull;
+     uint16_t best_looks = 0;
+     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);

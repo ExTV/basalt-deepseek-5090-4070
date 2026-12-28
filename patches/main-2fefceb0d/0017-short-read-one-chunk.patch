@@ -1,0 +1,45 @@
+--- a/src/models/deepseek41/ops_kernels.cpp
++++ b/src/models/deepseek41/ops_kernels.cpp
+@@ -587,7 +587,7 @@
+     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
+                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
+     r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? vision_room() : 0);
+-    r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
++    r.beside_homes = prefillp::workspace_bytes(d, prefillp::short_chunk()) + prefillp::kShortMargin;
+     r.modules = mod_room;
+     return r;
+ }
+--- a/src/models/deepseek41/prefill_plan.hpp
++++ b/src/models/deepseek41/prefill_plan.hpp
+@@ -4,6 +4,7 @@
+ 
+ #include "models/deepseek41/context_policy.hpp"
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <cstdint>
+ #include <string>
+@@ -33,6 +34,12 @@
+ constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
+ constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
+ constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
++// [ds-short-chunk] BASALT_DS41_SHORT_CHUNK=2048: a short read plans one chunk of that many tokens (and the tier keeps
++// that workspace free beside the homes), so a 1,025-2,048-token read is not two chunks
++inline int short_chunk() {
++    static const int c = [] { const char* v = std::getenv("BASALT_DS41_SHORT_CHUNK"); return v && std::atoi(v) == 2048 ? 2048 : kShortChunk; }();
++    return c;
++}
+ constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
+ constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
+ constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+--- a/src/models/deepseek41/session_prompt.cpp
++++ b/src/models/deepseek41/session_prompt.cpp
+@@ -290,7 +290,7 @@
+     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
+     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
+     // reads it without lending the VRAM expert tier
+-    int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
++    int plan_t = beside ? prefillp::short_chunk() : tokens;   // the token count the standing plan was made for
+     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
+     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;

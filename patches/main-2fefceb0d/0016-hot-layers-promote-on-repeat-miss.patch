@@ -1,0 +1,14 @@
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -1026,7 +1026,10 @@
+ 
+ void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
+     // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
+-    if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
++    // [ds-promote] BASALT_TIER_HOT_PROMOTE=1: a hot layer has no expert in the file, so it promotes on a repeat miss as a
++    // tier without a file does, not after kPromoteUses CPU uses
++    static const bool hot_promote = [] { const char* v = std::getenv("BASALT_TIER_HOT_PROMOTE"); return v && *v == '1'; }();
++    if (reads_.is_open() && (!hot_promote || layer >= hot_layers_) && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
+     if (move_to_peer(layer, lk.experts[i], lk.host[i])) return;
+     if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
+         uint64_t best = 0;

@@ -1,0 +1,24 @@
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -848,7 +848,9 @@
+     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
+     // [ds-layers] a hot layer has no expert in the file, so none of its RAM places changes under a bus copy: it
+     // fetches as a tier without a file does
+-    const bool spilling = (reads_.is_open() || hot_layers_ > 0) && layer >= hot_layers_;   // [ds-ram-bytes] also when RAM holds every expert
++    // [ds-late-fast] BASALT_TIER_LATE_FAST=1: when RAM holds every expert the later layers also fetch over the bus
++    static const bool late_fast = [] { const char* v = std::getenv("BASALT_TIER_LATE_FAST"); return v && *v == '1'; }();
++    const bool spilling = (reads_.is_open() || (hot_layers_ > 0 && !late_fast)) && layer >= hot_layers_;   // [ds-ram-bytes] also when RAM holds every expert
+     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
+     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
+     // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
+@@ -1029,7 +1031,9 @@
+     // [ds-promote] BASALT_TIER_HOT_PROMOTE=1: a hot layer has no expert in the file, so it promotes on a repeat miss as a
+     // tier without a file does, not after kPromoteUses CPU uses
+     static const bool hot_promote = [] { const char* v = std::getenv("BASALT_TIER_HOT_PROMOTE"); return v && *v == '1'; }();
+-    if ((reads_.is_open() || hot_layers_ > 0) && (!hot_promote || layer >= hot_layers_) && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
++    // [ds-late-fast] ... and promote on a repeat miss, as the hot layers do
++    static const bool late_fast = [] { const char* v = std::getenv("BASALT_TIER_LATE_FAST"); return v && *v == '1'; }();
++    if ((reads_.is_open() || (hot_layers_ > 0 && !late_fast)) && (!hot_promote || layer >= hot_layers_) && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
+     if (move_to_peer(layer, lk.experts[i], lk.host[i])) return;
+     if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
+         uint64_t best = 0;
